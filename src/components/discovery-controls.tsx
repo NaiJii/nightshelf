@@ -5,11 +5,11 @@ import { ScrollView, Text, TextInput, View } from "react-native";
 import { router } from "expo-router";
 import { SOURCES, filterDiscovery } from "../lib/parser";
 import { providerInfo } from "../lib/provider-info";
-import { useShelf } from "../lib/app-state";
+import { useDiscoveryState } from "../lib/app-state";
 import { Chip, color, Icon, ui } from "./ui";
 
 export function DiscoveryControls() {
-  const { catalog, preferences: p, updatePreferences: update } = useShelf();
+  const { catalog, preferences: p, updatePreferences: update } = useDiscoveryState();
   const [expanded, setExpanded] = useState(false);
   const [languagesOpen, setLanguagesOpen] = useState(false);
   const [tagQuery, setTagQuery] = useState("");
@@ -41,7 +41,7 @@ export function DiscoveryControls() {
 }
 
 export function PopularPeriods() {
-  const { preferences, updatePreferences } = useShelf();
+  const { preferences, updatePreferences } = useDiscoveryState();
   const labels = { week: "Weekly", month: "Monthly", all: "All time" };
   return <View style={{ flexDirection: "row", marginTop: 12, marginBottom: 4, backgroundColor: color.surface, borderRadius: 12, padding: 3 }}>{providerInfo(preferences.source).periods.map(period => <Pressable key={period} accessibilityRole="tab" accessibilityState={{ selected: preferences.period === period }} onPress={() => updatePreferences({ period })} style={{ flex: 1, alignItems: "center", paddingVertical: 11, borderRadius: 9, backgroundColor: preferences.period === period ? color.raised : "transparent" }}><Text style={{ color: preferences.period === period ? color.text : color.muted, fontWeight: "700", fontSize: 12 }}>{labels[period]}</Text></Pressable>)}</View>;
 }

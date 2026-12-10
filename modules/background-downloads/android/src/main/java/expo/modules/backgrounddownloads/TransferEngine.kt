@@ -25,6 +25,19 @@ class TransferEngine(context: Context) : ContextWrapper(context) {
     private var accountedBytes = 0L
     private var accountedAt = 0L
     private var writers = 0
+
+    fun target(context: Context, uri: String): File {
+      require(uri.startsWith("file://")) { "Invalid download path" }
+      val file = File(Uri.parse(uri).path ?: "").canonicalFile
+      require(file.path.startsWith(File(context.filesDir, "nightshelf/library").canonicalPath + File.separator)) { "Download outside library" }
+      return file
+    }
+
+    fun imageValid(file: File): Boolean {
+      val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(file.path, options)
+      return options.outWidth > 0 && options.outHeight > 0
+    }
   }
   // Reconcile external deletions/writes at page boundaries, never in the chunk loop.
   private fun refreshStorage() {
@@ -70,7 +83,9 @@ class TransferEngine(context: Context) : ContextWrapper(context) {
           }
           writeMetadata(marker, JSONObject().put("kind", "novel").put("hash", hash(textFile)).toString()); done++
         } else {
-          val urls = JSONArray(); val hashes = JSONArray()
+          val urls = JSONArray((0 until files.length()).map { files.getJSONObject(it).getString("url") })
+          val hashes = JSONArray()
+          writeMetadata(File(marker.parentFile, ".panels.json"), JSONObject().put("urls", urls).toString())
           // Keep a valid saved chapter visible while checking reusable pages.
           for (index in 0 until files.length()) {
             if (cancelled.get()) throw InterruptedException("Paused from notification")
@@ -87,7 +102,7 @@ class TransferEngine(context: Context) : ContextWrapper(context) {
               fetch(file, output, marker, cancelled, plan.optBoolean("allowMetered"), plan.optLong("limitBytes"))
               writeMetadata(original, url)
             }
-            urls.put(url); hashes.put(if (reusable) digest else hash(output)); done++
+            hashes.put(if (reusable) digest else hash(output)); done++
             val message = "${plan.getString("title")} · ${chapter.getString("id")} · ${index + 1}/${files.length()}"
             state(this, id, "running", message, done.toDouble() / total, chapter.getString("id"), (index + 1).toDouble() / files.length(), chapterIndex, chapters.length()); update(message, done * 100 / total)
           }
@@ -100,12 +115,7 @@ class TransferEngine(context: Context) : ContextWrapper(context) {
       File(directory(this), "$id.plan").delete()
     } finally { synchronized(STORAGE_LOCK) { writers-- } }
   }
-  private fun target(uri: String): File {
-    require(uri.startsWith("file://")) { "Invalid download path" }
-    val file = File(Uri.parse(uri).path ?: "").canonicalFile
-    require(file.path.startsWith(File(filesDir, "nightshelf/library").canonicalPath + File.separator)) { "Download outside library" }
-    return file
-  }
+  private fun target(uri: String): File = target(this, uri)
   private fun fetch(file: JSONObject, output: File, marker: File, cancelled: AtomicBoolean, allowMetered: Boolean, limitBytes: Long) {
     var url = URL(file.getString("url")); var connection: HttpURLConnection? = null
     try {
@@ -163,7 +173,6 @@ class TransferEngine(context: Context) : ContextWrapper(context) {
       throw error
     } finally { connection?.disconnect() }
   }
-  private fun imageValid(file: File): Boolean { val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }; BitmapFactory.decodeFile(file.path, options); return options.outWidth > 0 && options.outHeight > 0 }
   private fun hash(file: File): String { val digest = MessageDigest.getInstance("MD5"); file.inputStream().use { input -> val buffer = ByteArray(65536); while (true) { val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) } }; return digest.digest().joinToString("") { "%02x".format(it) } }
   private fun directorySize(file: File): Long = if (file.isDirectory) file.listFiles()?.sumOf { directorySize(it) } ?: 0 else file.length()
 }

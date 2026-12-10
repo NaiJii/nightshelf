@@ -3,7 +3,7 @@ import { createContext, ReactNode, useCallback, useContext, useEffect, useLayout
 import { AppState } from "react-native";
 import NetInfo from "@react-native-community/netinfo";
 import { Directory, File, Paths } from "expo-file-system";
-import { useShelf } from "../lib/app-state";
+import { useAutoAppUpdates } from "../lib/app-state";
 import { ROOT } from "../lib/storage";
 import { networkGuard } from "../lib/network";
 import { installedApp } from "../lib/app-updates";
@@ -13,7 +13,7 @@ function cache() {
   try { return JSON.parse(new File(ROOT, "app-update.json").textSync()) as { checkedAt?: number; update?: unknown }; } catch { return {}; }
 }
 function useUpdatesState() {
-  const { preferences } = useShelf();
+  const autoAppUpdates = useAutoAppUpdates();
   const [installed] = useState(installedApp);
   const [initial] = useState(cache);
   const [update, setUpdate] = useState(() => installed ? validAppUpdate(initial.update, installed) : null);
@@ -29,7 +29,7 @@ function useUpdatesState() {
   const mounted = useRef(true);
   const latestCheck = useRef<(manual?: boolean) => Promise<void>>(async () => {});
   const check = useCallback(async function checkUpdates(manual = false): Promise<void> {
-    if (!installed || busy.current || (!manual && (preferences.autoAppUpdates === false || checkedLaunch.current === launch.current))) return;
+    if (!installed || busy.current || (!manual && (!autoAppUpdates || checkedLaunch.current === launch.current))) return;
     const generation = launch.current;
     busy.current = true;
     try {
@@ -59,7 +59,7 @@ function useUpdatesState() {
       if (mounted.current) setChecking(false);
       if (mounted.current && generation !== launch.current && AppState.currentState === "active") void latestCheck.current();
     }
-  }, [installed, preferences.autoAppUpdates]);
+  }, [installed, autoAppUpdates]);
   useLayoutEffect(() => { latestCheck.current = check; }, [check]);
   useEffect(() => {
     mounted.current = true;

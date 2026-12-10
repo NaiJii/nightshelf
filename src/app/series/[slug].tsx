@@ -9,8 +9,9 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useDownloads, useShelf } from "../../lib/app-state";
 import { Chip, color, Cover, DownloadBadge, DownloadIndicator, Icon, ui } from "../../components/ui";
 import { PublicationStatus } from "../../components/story-row";
-import { useDownloadDrawer } from "../../components/download-drawer";
-import { chapterProgress, chapterList, chapterListCached, kindOf, nextUnread, sourceOf, formatRating, selectChapters, resumeTarget } from "../../lib/parser";
+import { useDownloadDrawer } from "../../components/download-drawer-context";
+import { chapterProgress, chapterList, chapterListCached, kindOf, nextUnread, sourceOf, formatRating, resumeTarget } from "../../lib/parser";
+import { unreadReleases } from "../../lib/release-policy";
 import { chapterIntact, chapterReadState, readingHistory } from "../../lib/storage";
 import { estimateDownload, formatBytes, freeBytes } from "../../lib/library-tools";
 import { useSourceRetry } from "../../components/use-source-retry";
@@ -32,12 +33,21 @@ export default function SeriesDetails() {
   const showSheet = useActionSheet();
   const showDownloads = useDownloadDrawer();
   const { slug, filter: initialFilter, chapters: showChapters } = useLocalSearchParams<{ slug: string; filter?: string; chapters?: string }>();
-  const { catalog, startDownload, loadDetails, cancelDetails, detailsLoading, detailsErrors, notice, dismissNotice, read, setReadStatus, removeDownloads, deleting, connection } = useShelf();
-  const downloads = useDownloads();
-  const [filter, setFilter] = useState(initialFilter === "downloaded" ? "saved" : initialFilter === "unread" ? "unread" : "all");
+  const { catalog, startDownload, loadDetails, cancelDetails, detailsLoading, detailsErrors, notice, dismissNotice, read, updates, setReadStatus, removeDownloads, deleting, connection } = useShelf();
+  const downloads = useDownloads(true);
+  const routeFilter = initialFilter === "downloaded" ? "saved" : initialFilter === "unread" || initialFilter === "new" ? initialFilter : "all";
+  const routeKey = `${slug}:${routeFilter}`;
+  const [filterRoute, setFilterRoute] = useState(routeKey);
+  const [filter, setFilter] = useState(routeFilter);
   const [query, setQuery] = useState("");
   const [newest, setNewest] = useState(true);
   const [selected, setSelected] = useState<string[]>([]);
+  if (filterRoute !== routeKey) {
+    setFilterRoute(routeKey);
+    setFilter(routeFilter);
+    setQuery("");
+    setSelected([]);
+  }
   const [jumpOpen, setJumpOpen] = useState(false);
   const [jumpValue, setJumpValue] = useState("");
   const [jumpMessage, setJumpMessage] = useState("");
@@ -59,7 +69,7 @@ export default function SeriesDetails() {
   useFocusEffect(useCallback(() => { setHistory(readingHistory()); }, [setHistory]));
   useFocusEffect(useCallback(() => { void loadDetails(slug); return () => cancelDetails(slug); }, [loadDetails, cancelDetails, slug]));
   const item = catalog.find(value => value.slug === slug);
-  const readNow = useReaderNavigation(slug, item?.title, undefined, undefined, true);
+  const readNow = useReaderNavigation(slug, item?.title);
   const verifyDetails = useSourceRetry(() => { void loadDetails(slug, true); }, item ? sourceOf(item) : undefined);
   const { owned, ownedSet, savedRead, all, listed, locked, available } = useMemo(() => {
     const owned = item?.localChapters || [];
@@ -81,7 +91,11 @@ export default function SeriesDetails() {
   const estimate = useDownloadEstimate(slug, missingCount, novel, sampleIds);
   const ledger = useMemo(() => read[slug] || {}, [read, slug]);
   const searchTerm = useDeferredValue(query);
-  const visible = useMemo(() => chapterList(listed, owned, ledger, filter, searchTerm, newest, item?.chapterTitles), [listed, owned, ledger, filter, searchTerm, newest, item?.chapterTitles]);
+  const newChapters = useMemo(() => new Set(unreadReleases(updates?.[slug], ledger, item?.chapterIds)), [updates, slug, ledger, item?.chapterIds]);
+  const visible = useMemo(() => {
+    const chapters = chapterList(listed, owned, ledger, filter, searchTerm, newest, item?.chapterTitles);
+    return filter === "new" ? chapters.filter(id => newChapters.has(id)) : chapters;
+  }, [listed, owned, ledger, filter, searchTerm, newest, item?.chapterTitles, newChapters]);
   const unread = useMemo(() => chapterList(item?.chapterIds, owned, ledger, "unread", "", false), [item?.chapterIds, owned, ledger]);
   useLayoutEffect(()=>{ visibleIds.current = visible; },[visible]);
   if (!item) return <SafeAreaView style={ui.safe}><Pressable onPress={() => router.back()}><Text style={ui.empty}>Back · story unavailable</Text></Pressable></SafeAreaView>;
@@ -89,6 +103,10 @@ export default function SeriesDetails() {
   const fullList = chapterListCached(item);
   const loadingChapters = detailsLoading.includes(slug);
   const chapterError = detailsErrors?.[slug];
+  const emptyMessage = filter === "new" && !newChapters.size ? "No new unread chapters."
+    : all.length ? "No chapters match these filters."
+    : sourceOf(item) === "webtoon" && item.detailsCached ? "No public episodes. Restricted episodes require WEBTOON."
+    : "No chapters loaded. Pull to refresh.";
   const savedSelection = chosen.filter(id => ownedSet.has(id));
   const chosenSet = new Set(chosen);
   const job = downloads.find(value => value.series.slug === slug);
@@ -99,8 +117,12 @@ export default function SeriesDetails() {
   const firstSaved = resumeTarget(item, history[slug], ledger) || nextUnread(chapterList(item.chapterIds, owned, {}, "all", "", false), undefined, ledger) || continuation || ascendingSaved[0];
   const continueLabel = firstSaved ? readingActionLabel(firstSaved, ownedSet.has(firstSaved), chapterProgress(history[slug], firstSaved), Boolean(ledger[firstSaved])) : "";
   const offline = ["Offline", "No internet"].includes(connection?.label || "");
+  function setChapterReading(ids: string[], value: boolean) {
+    const nextHistory = setReadStatus(slug, ids, value);
+    if (nextHistory) setHistory(nextHistory);
+  }
   function explain(chapter: string) {
-    const failed = job?.status === "error" && (job.chapters || selectChapters(all.map(id => ({ id, url: "" })), job.selection).map(value => value.id)).includes(chapter);
+    const failed = job?.status === "error" && pendingChapters.has(chapter);
     const message = unavailableChapter({ locked: locked.has(chapter), offline: !ownedSet.has(chapter) && offline, damaged: ownedSet.has(chapter) && !chapterIntact(slug, chapter), failed: !ownedSet.has(chapter) && failed });
     if (!message) return false;
     showSheet(locked.has(chapter) ? "Provider access required" : offline ? "Internet required" : "Chapter not ready", message, [
@@ -125,11 +147,10 @@ export default function SeriesDetails() {
       { text: "Select from here", onPress: () => withFullList(() => { const ids = chapterList(item?.chapterIds, owned, {}, "all", "", false); setSelected(ids.slice(ids.indexOf(chapter))); setFilter("all"); setQuery(""); }) },
       { text: "Mark previous chapters read", onPress: () => withFullList(() => { const ids = chapterList(item?.chapterIds, owned, {}, "all", "", false); mark(ids.slice(0, ids.indexOf(chapter))); }) },
       ...(selected.length ? [{ text: "Select range to here", onPress: () => withFullList(() => { const ids = chapterList(item?.chapterIds, owned, {}, "all", "", false); const a = ids.indexOf(selected[0]), b = ids.indexOf(chapter); if(a>=0 && b>=0) setSelected(ids.slice(Math.min(a,b),Math.max(a,b)+1)); }) }] : []),
-      { text: ledger[chapter] ? "Mark unread" : "Mark read", onPress: () => { setReadStatus(slug, [chapter], !read[slug]?.[chapter]); setHistory(readingHistory()); } },
+      { text: ledger[chapter] ? "Mark unread" : "Mark read", onPress: () => setChapterReading([chapter], !ledger[chapter]) },
       { text: "Cancel", style: "cancel" },
     ]);
   }
-  function open(chapter: string) { if (explain(chapter)) return; router.push({ pathname: "/reader/[slug]/[chapter]", params: { slug, chapter, title: item?.title, entry:ledger[chapter] ? "start" : undefined } }); }
   function toggle(chapter: string) { if (explain(chapter)) return; setSelected(current => current.includes(chapter) ? current.filter(id => id !== chapter) : [...current, chapter]); }
   function scrollToJump() { const index=visibleIds.current.indexOf(jumpRequest.current); if(index>=0)listRef.current?.scrollToIndex({index,animated:true,viewPosition:0.2}); }
   function jump() {
@@ -144,8 +165,8 @@ export default function SeriesDetails() {
     if (!ids.length) return;
     showSheet("Reading status", `${ids.length} chapter${ids.length === 1 ? "" : "s"}`, [
       { text: "Cancel", style: "cancel" },
-      { text: "Mark read", onPress: () => { setReadStatus(slug, ids, true); setHistory(readingHistory()); setSelected([]); } },
-      { text: "Mark unread", onPress: () => { setReadStatus(slug, ids, false); setHistory(readingHistory()); setSelected([]); } },
+      { text: "Mark read", onPress: () => { setChapterReading(ids, true); setSelected([]); } },
+      { text: "Mark unread", onPress: () => { setChapterReading(ids, false); setSelected([]); } },
     ]);
   }
   function erase(ids: string[], everything = false) {
@@ -186,21 +207,31 @@ export default function SeriesDetails() {
         {loadingChapters && <View accessibilityLiveRegion="polite" style={[ui.row, { paddingVertical: 12 }]}><ActivityIndicator size="small" color={color.lilac} /><Text style={ui.muted}>{fullList ? "Refreshing chapters…" : "Loading chapters…"}</Text></View>}
         {chapterError && !loadingChapters && <View accessibilityLiveRegion="polite" style={{ paddingVertical: 12 }}><Text style={{ color: "#f08080", fontSize: 12 }}>{chapterError}</Text><Pressable accessibilityLabel="Retry loading chapters" onPress={() => void loadDetails(slug, true)} style={{ minHeight: 44, justifyContent: "center", alignSelf: "flex-start" }}><Text style={{ color: color.lilac, fontWeight: "700" }}>Retry chapters</Text></Pressable></View>}
         <TextInput accessibilityLabel="Search chapters" placeholder="Find a chapter…" placeholderTextColor={color.muted} value={query} onChangeText={setQuery} style={{ color: color.text, padding: 14, borderRadius: 12, backgroundColor: color.surface, marginTop: 14 }} />
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7, marginVertical: 12 }}>{[["all", "All"], ["unread", "Unread"], ["saved", "Saved"]].map(([key, label]) => <Chip key={key} text={label} active={filter === key} onPress={() => setFilter(key)} />)}<Pressable accessibilityLabel={`Chapter order: ${newest ? "newest first" : "oldest first"}. Tap to reverse.`} onPress={() => setNewest(value => !value)} style={[ui.chip, ui.row]}><Icon name="swap-vertical-outline" size={16} tint={color.lilac} /><Text style={{ color: color.lilac, fontSize: 12, fontWeight: "700" }}>{newest ? "Newest" : "Oldest"}</Text></Pressable></View>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7, marginVertical: 12 }}>{[["all", "All"], ["unread", "Unread"], ["saved", "Saved"], ...(newChapters.size || filter === "new" ? [["new", "New"]] : [])].map(([key, label]) => <Chip key={key} text={label} active={filter === key} onPress={() => setFilter(key)} />)}<Pressable accessibilityLabel={`Chapter order: ${newest ? "newest first" : "oldest first"}. Tap to reverse.`} onPress={() => setNewest(value => !value)} style={[ui.chip, ui.row]}><Icon name="swap-vertical-outline" size={16} tint={color.lilac} /><Text style={{ color: color.lilac, fontSize: 12, fontWeight: "700" }}>{newest ? "Newest" : "Oldest"}</Text></Pressable></View>
         <View style={[ui.row, { flexWrap: "wrap", paddingBottom: 12 }]}><Pressable disabled={deleting || !all.length || !fullList} onPress={() => setSelected(current => [...new Set([...current, ...all.filter(id=>!locked.has(id))])])} style={{ paddingVertical: 10 }}><Text style={{ color: color.lilac }}>Select all ({all.length})</Text></Pressable><Pressable accessibilityLabel={`Select all ${unread.length} unread chapters`} accessibilityHint="Includes saved chapters. Download saves only missing chapters." disabled={deleting || !fullList || !unread.length} onPress={() => { setSelected(unread); setFilter("unread"); setQuery(""); }} style={{ minHeight: 44, justifyContent: "center", opacity: deleting || !fullList || !unread.length ? 0.4 : 1 }}><Text style={{ color: color.lilac }}>Select all unread ({unread.length})</Text></Pressable></View>
       </View>}
-      ListEmptyComponent={<View style={{ paddingVertical: 28 }}>{detailsLoading.includes(slug) ? <ActivityIndicator color={color.lilac} /> : <Text style={ui.muted}>{all.length ? "No chapters match these filters." : (sourceOf(item) === "webtoon" && item.detailsCached ? "No public episodes. Restricted episodes require WEBTOON." : "No chapters loaded. Pull to refresh.")}</Text>}</View>}
+      ListEmptyComponent={loadingChapters || chapterError ? null : <View style={{ paddingVertical: 28 }}><Text style={ui.muted}>{emptyMessage}</Text></View>}
       renderItem={({ item: chapter }) => {
         const isSaved = ownedSet.has(chapter), isRead = Boolean(ledger[chapter]), checked = chosenSet.has(chapter);
-        const pending = pendingChapters.has(chapter);
-        const readable = isSaved || (pending && chapterReadState(slug, chapter).files.length > 0);
+        const status = pendingChapters.has(chapter) ? job?.status : undefined;
+        const needsControls = status === "paused" || status === "error" || status === "cancelling";
+        const detail = isSaved ? "downloaded" : status === "error" ? "download needs attention" : status === "paused" ? "download paused" : status === "cancelling" ? "download stopping" : status === "waiting" ? "download waiting" : status ? "download pending" : "not downloaded";
+        const openRow = () => {
+          if (isSaved) { readNow.go(chapter); return; }
+          if (!status) { toggle(chapter); return; }
+          if (needsControls) {
+            const state = chapterReadState(slug, chapter);
+            if (!state.complete && !state.files.length) { showDownloads(); return; }
+          }
+          readNow.go(chapter);
+        };
         const progress = isRead ? 1 : Math.min(0.99, chapterProgress(history[slug], chapter));
         const chapterTitle = item.chapterTitles?.[chapter] || `Chapter ${chapter}`;
         return <View style={[ui.row, { position: "relative", overflow: "hidden", gap: 3, borderBottomWidth: 1, borderColor: color.line, backgroundColor: checked || chapter===jumpTarget ? "#8b5cf626" : isSaved ? "#65cba10d" : "transparent", borderLeftWidth: 3, borderLeftColor: isSaved ? "#65cba180" : "transparent" }]}>
           <View pointerEvents="none" accessibilityRole="progressbar" accessibilityLabel={`Chapter ${chapter} reading progress`} accessibilityValue={{ min: 0, max: 100, now: Math.floor(progress * 100) }} style={{ position: "absolute", top: 0, bottom: 0, left: 0, width: `${progress * 100}%`, backgroundColor: isRead ? "#65cba118" : "#8b5cf61c" }} />
           <Pressable disabled={deleting || locked.has(chapter)} accessibilityRole="checkbox" accessibilityLabel={`Select chapter ${chapter}`} accessibilityState={{ checked }} onPress={() => toggle(chapter)} style={{ padding: 12 }}><Icon name={checked ? "checkbox" : "square-outline"} tint={checked ? color.lilac : color.muted} /></Pressable>
-          <Pressable disabled={deleting} accessibilityLabel={`${chapterTitle}, ${isSaved ? "downloaded" : readable ? "ready to start reading" : pending ? "download pending" : "not downloaded"}`} accessibilityHint={readable || pending ? "Read available panels. Hold for more actions." : locked.has(chapter) ? "Provider access required" : "Select for download. Hold for Read now or Read from here."} onPress={() => isSaved ? open(chapter) : pending ? readNow.go(chapter) : toggle(chapter)} onLongPress={() => chapterActions(chapter)} style={{ flex: 1, paddingVertical: 16 }}><View style={[ui.row, { gap: 7 }]}>{locked.has(chapter)?<Icon name="lock-closed-outline" size={16} tint={color.muted}/>:isSaved ? <Icon name="download-outline" size={16} tint="#9de1bf" /> : readable ? <Icon name="play-outline" size={16} tint={color.lilac}/> : null}<Text style={[ui.text, { flex: 1, fontWeight: "600", color: isSaved ? "#9de1bf" : color.text }]}>{chapterTitle}</Text></View></Pressable>
-          <View style={{marginLeft:4}}>{!isSaved && <DownloadBadge slug={slug} chapter={chapter}/>}</View><Pressable accessibilityLabel={`Actions for chapter ${chapter}`} onPress={() => chapterActions(chapter)} style={{padding:10,minHeight:44,justifyContent:"center"}}><Icon name="ellipsis-vertical" size={18} tint={color.muted}/></Pressable><Pressable accessibilityRole="checkbox" accessibilityLabel={`Chapter ${chapter} read`} accessibilityState={{ checked: isRead }} onPress={() => { setReadStatus(slug, [chapter], !isRead); setHistory(readingHistory()); }} style={{ padding: 14 }}><Icon name={isRead ? "checkmark-circle" : "checkmark-circle-outline"} tint={isRead ? "#65cba1" : color.muted} /></Pressable>
+          <Pressable disabled={deleting} accessibilityLabel={`${chapterTitle}, ${detail}`} accessibilityHint={locked.has(chapter) ? "Provider access required" : needsControls && !isSaved ? "Read saved panels or open download controls." : isSaved || status ? "Open reader. Hold for more actions." : "Select for download. Hold for Read now or Read from here."} onPress={openRow} onLongPress={() => chapterActions(chapter)} style={{ flex: 1, paddingVertical: 16 }}><View style={[ui.row, { gap: 7 }]}>{locked.has(chapter)?<Icon name="lock-closed-outline" size={16} tint={color.muted}/>:isSaved ? <Icon name="download-outline" size={16} tint="#9de1bf" /> : null}<Text style={[ui.text, { flex: 1, fontWeight: "600", color: isSaved ? "#9de1bf" : color.text }]}>{chapterTitle}</Text></View></Pressable>
+          <View style={{marginLeft:4}}>{!isSaved && <DownloadBadge slug={slug} chapter={chapter}/>}</View><Pressable accessibilityLabel={`Actions for chapter ${chapter}`} onPress={() => chapterActions(chapter)} style={{padding:10,minHeight:44,justifyContent:"center"}}><Icon name="ellipsis-vertical" size={18} tint={color.muted}/></Pressable><Pressable accessibilityRole="checkbox" accessibilityLabel={`Chapter ${chapter} read`} accessibilityState={{ checked: isRead }} onPress={() => setChapterReading([chapter], !isRead)} style={{ padding: 14 }}><Icon name={isRead ? "checkmark-circle" : "checkmark-circle-outline"} tint={isRead ? "#65cba1" : color.muted} /></Pressable>
         </View>;
       }} />
     <DownloadStatus slug={slug} showControls={showDownloads} />

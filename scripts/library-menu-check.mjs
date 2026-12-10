@@ -62,6 +62,9 @@ assert.equal(nodes(render()).find(node=>node.type==='FlatList').props.data.lengt
 countedTab.props.onPress();
 assert.equal(nodes(render()).find(node=>node.type==='FlatList').props.data.length,1,'choosing a category clears hidden status filters');
 shelf.read={};
+story.chapterIds=['0','1','2'];
+const downloadAction=nodes(nodes(render()).find(node=>node.type==='FlatList').props.renderItem({item:story})).find(node=>node.type==='ReadingAction');
+assert.equal(downloadAction.props.chapter,'1','Downloads points to a saved chapter even when earlier chapters exist online');
 
 assert.ok(!nodes(list.props.ListHeaderComponent).some(node => node.type === "DownloadList"), "queue controls live in the shared drawer rather than expanding the library header");
 assert.equal(list.props.refreshControl.type, "RefreshControl");
@@ -122,4 +125,11 @@ shelf.catalog = [
 ];
 shelf.saved = {'active-hiatus':{bookmarked:true,list:'reading'}};
 assert.deepEqual(findList().props.data.map(item=>item.slug),['active-hiatus','example','hiatus','finished']);
+shelf.catalog=[{...story,slug:'a',title:'A',status:'Completed',updatedAt:'2026-12-09'},{...story,slug:'b',title:'B',updatedAt:'2026-12-01'}];
+libraryHeader().find(node=>node.props?.accessibilityLabel==='Sort: Recent activity').props.onPress();
+alerts.at(-1)[2].find(action=>action.text==='Title').onPress();
+assert.deepEqual(findList().props.data.map(item=>item.slug),['a','b'],'Title sorting does not group by publication status first');
+libraryHeader().find(node=>node.props?.accessibilityLabel==='Sort: Title').props.onPress();
+alerts.at(-1)[2].find(action=>action.text==='Recently updated').onPress();
+assert.deepEqual(findList().props.data.map(item=>item.slug),['a','b'],'Recently updated uses release date before publication status');
 console.log('Library search, long-press selection, status ordering and bulk changes passed');

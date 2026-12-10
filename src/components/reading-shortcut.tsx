@@ -3,15 +3,14 @@ import { router } from "expo-router";
 import { readingActionLabel } from "../lib/reading-ux";
 import { useShelf } from "../lib/app-state";
 import { chapterProgress, type Series } from "../lib/parser";
-import { readingHistory } from "../lib/storage";
+import type { ReadingPosition } from "../lib/storage";
 import { useReaderNavigation } from "./use-reader-navigation";
 import { Pressable } from "./pressable";
 import { color, Cover, Icon, ui } from "./ui";
 
-export function ReadingShortcut({item, chapter}: {item:Series;chapter:string}) {
+export function ReadingShortcut({item, chapter, history}: {item:Series;chapter:string;history?:ReadingPosition}) {
   const { read, catalogReady } = useShelf();
-  const navigation = useReaderNavigation(item.slug,item.title,undefined,undefined,true);
-  const history = readingHistory()[item.slug];
+  const navigation = useReaderNavigation(item.slug, item.title);
   const fraction = read[item.slug]?.[chapter] ? 1 : chapterProgress(history,chapter);
   const resumable = history?.chapter === chapter || Boolean(history?.chapters?.[chapter]);
   const saved = Boolean(item.localChapters?.includes(chapter));

@@ -6,6 +6,7 @@ import android.os.Build
 import androidx.work.*
 import org.json.JSONObject
 import java.io.File
+import java.io.FileNotFoundException
 import java.util.concurrent.atomic.AtomicBoolean
 
 class DownloadWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
@@ -41,14 +42,25 @@ class DownloadWorker(context: Context, params: WorkerParameters) : Worker(contex
   override fun onStopped() { cancelled?.set(true); super.onStopped() }
   companion object {
     fun enqueue(context: Context, id: String) {
-      val plan = JSONObject(File(DownloadService.directory(context), "$id.plan").readText())
+      submit(context, id, restore = false)
+    }
+    fun restoreScheduled(context: Context, id: String) {
+      // KEEP retains a live request or recreates one if the process died before WorkManager committed it.
+      submit(context, id, restore = true)?.result?.get()
+    }
+    private fun submit(context: Context, id: String, restore: Boolean): Operation? {
+      val file = File(DownloadService.directory(context), "$id.plan")
+      val plan = try { JSONObject(file.readText()) } catch (error: FileNotFoundException) {
+        if (restore && !file.exists()) return null // A live request finished during recovery.
+        throw error
+      }
       val metered = MeteredPolicy.allowsMetered(plan.optBoolean("allowMetered")) {
         val preferences = File(context.filesDir, "nightshelf/preferences.json")
         try { preferences.exists() && JSONObject(preferences.readText()).optString("mobileData") == "never" } catch (_: Exception) { true }
       }
       val request = OneTimeWorkRequest.Builder(DownloadWorker::class.java).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, java.util.concurrent.TimeUnit.SECONDS).setInputData(Data.Builder().putString("id", id).build()).setConstraints(Constraints.Builder().setRequiredNetworkType(if (metered) NetworkType.CONNECTED else NetworkType.UNMETERED).build()).build()
-      DownloadService.state(context, id, "queued", "Waiting for Android · Wi-Fi downloads", 0.0, scheduled = true)
-      WorkManager.getInstance(context).enqueueUniqueWork("nightshelf-$id", ExistingWorkPolicy.KEEP, request)
+      if (!restore) DownloadService.state(context, id, "queued", "Waiting for Android · Wi-Fi downloads", 0.0, scheduled = true)
+      return WorkManager.getInstance(context).enqueueUniqueWork("nightshelf-$id", ExistingWorkPolicy.KEEP, request)
     }
     fun pause(context: Context, id: String) = WorkManager.getInstance(context).cancelUniqueWork("nightshelf-$id").result
   }

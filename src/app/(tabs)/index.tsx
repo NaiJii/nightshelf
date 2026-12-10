@@ -132,7 +132,7 @@ export default function Home() {
       ? { ...latestOptions, mode: "comics" as const, sort: "smart" as const }
       : { ...latestOptions, mode: "all" as const, sort: "trending" as const, period: preferences.period };
     const rankings = browse({ ...rankingOptions, refresh: true }, FIRST_PAGE, controller.signal, true, access);
-    const tasks = [loadLatest(true, true, access), loadFeatured(access), rankings, sync(false, true, access)];
+    const tasks = [loadLatest(true, true, access), loadFeatured(access), rankings, sync(false, access)];
     let completed = 0;
     await Promise.allSettled(tasks.map(task => task.finally(() => {
       completed += 1;
@@ -195,7 +195,7 @@ export default function Home() {
     <PageHeading title="NightShelf" subtitle="COMICS & NOVELS" />
     <AppUpdateNotice />
     <DiscoveryControls />
-    {recent && <ReadingShortcut key={recent.item.slug} item={recent.item} chapter={recent.chapter}/>}
+    {recent && <ReadingShortcut key={recent.item.slug} item={recent.item} chapter={recent.chapter} history={history[recent.item.slug]}/>}
     <ReleaseFeed />
     {lead && <View style={ui.section}>
       <Pressable accessibilityLabel={`Hot today: ${lead.title}`} onPress={() => openSeries(lead)}

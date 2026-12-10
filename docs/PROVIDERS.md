@@ -38,7 +38,7 @@ interface Provider<Cursor> {
 
 `content` returns either `{kind: "images", assets}` or `{kind: "novel", text}`. Each image asset has a URL, referer and user agent. Novel text must be sanitized by its parser. Public chapter addresses come from adapters; the shared service checks availability and does not fabricate missing addresses. JS and native transfers use the emitted asset headers. The shared downloader owns files, completion markers, checksums and the queue.
 
-Optional `assetReferer` supplies cover request headers without embedding CDN rules in the shared transport. Other optional methods provide `rankings`, homepage `discover`, additional overview completeness checks (`needsDetails`), and a verification probe (`verify`). Notification grouping, automatic-release baselines and storage limits remain shared services.
+Optional `assetReferer` supplies cover request headers. Adapters can also provide `featured` stories, overview completeness checks (`needsDetails`), and a verification probe (`verify`). Notification grouping, automatic-release baselines and storage limits remain shared services.
 
 ## Transport and errors
 
@@ -59,7 +59,6 @@ Asset host checks remain in each source's existing image parser and the existing
 
 - Existing slugs, local file names, markers, read history, bookmarks and automatic-release baselines stay compatible.
 - The old `BrowseCursor` provider-specific fields are removed. Only runtime callers see the new envelope; no saved library data contains those cursors.
-- `searchCatalog` uses the same provider-aware browse/search path as Explore instead of its former Asura-only endpoint path.
 - Existing `webtoonLanguage` / `webtoonCollection` preference names remain as compatibility keys; the adapter query uses generic `language` / `collection` fields.
 - `Series` still mixes remote and local optional fields and retains `vortexId` for old cached entries. Adapters receive the existing DTO so no data migration is required. A separate persisted-model migration is outside this extraction.
 - Current chapter ordering/range/jump controls assume numeric episode/chapter labels; rating strings retain their current scales. A provider with UUID identities, volume ordering or another rating format needs an explicit compatible model/UI extension. The new boundary isolates that future work; it does not pretend those cases already work.

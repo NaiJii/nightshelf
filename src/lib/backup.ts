@@ -1,6 +1,6 @@
 import { readJson, writeJson } from "./json-store";
 import { File, Paths } from "expo-file-system";
-import { DEFAULT_PREFERENCES, ROOT, catalogMetadata, loadCatalog, loadCatalogAsync, loadPreferences, mergeCatalog, readingHistory, readChapters, savedStories, savePreferences } from "./storage";
+import { DEFAULT_PREFERENCES, ROOT, catalogMetadata, loadCatalog, loadCatalogAsync, loadPreferences, mergeCatalog, normalizePanelPosition, readingHistory, readChapters, savedStories, savePreferences } from "./storage";
 import type { Preferences } from "./storage";
 import { parseAlternativeTitles } from "./parser";
 import type { SavedStory, Series } from "./parser";
@@ -8,6 +8,10 @@ import { PROVIDERS, sourceIdForUrl } from "./provider-info";
 
 const part = (value: string) => /^[a-zA-Z0-9_.-]+$/.test(value) && value !== "." && value !== ".." && !["__proto__", "constructor", "prototype"].includes(value);
 const object = (value: unknown): value is Record<string, unknown> => Boolean(value && typeof value === "object" && !Array.isArray(value));
+function backupPosition(fraction: number, readAt: string, rawPanel: unknown) {
+  const panel = normalizePanelPosition(rawPanel);
+  return { fraction: Math.max(0, Math.min(1, fraction)), readAt, ...(panel ? { panel } : {}) };
+}
 export function createBackup(items = loadCatalog()): string {
   const saved = savedStories(), read = readChapters(), history = readingHistory();
   const catalog = items.filter(item => item.hasLocalFiles || saved[item.slug]?.liked || saved[item.slug]?.bookmarked || saved[item.slug]?.list || history[item.slug] || Object.keys(read[item.slug] || {}).length);
@@ -33,9 +37,9 @@ export function validateBackup(text: string) {
   for (const [slug, value] of Object.entries(data.history)) if (known.has(slug) && object(value) && typeof value.chapter === "string" && part(value.chapter) && typeof value.fraction === "number" && Number.isFinite(value.fraction) && typeof value.readAt === "string" && Number.isFinite(Date.parse(value.readAt))) {
     const chapters: NonNullable<ReturnType<typeof readingHistory>[string]["chapters"]> = {};
     if (object(value.chapters)) for (const [id, position] of Object.entries(value.chapters)) {
-      if (part(id) && object(position) && typeof position.fraction === "number" && Number.isFinite(position.fraction) && typeof position.readAt === "string" && Number.isFinite(Date.parse(position.readAt))) chapters[id] = { fraction: Math.max(0, Math.min(1, position.fraction)), readAt: position.readAt };
+      if (part(id) && object(position) && typeof position.fraction === "number" && Number.isFinite(position.fraction) && typeof position.readAt === "string" && Number.isFinite(Date.parse(position.readAt))) chapters[id] = backupPosition(position.fraction, position.readAt, position.panel);
     }
-    history[slug] = { chapter: value.chapter, fraction: Math.max(0, Math.min(1, value.fraction)), readAt: value.readAt, chapters };
+    history[slug] = { chapter: value.chapter, ...backupPosition(value.fraction, value.readAt, value.panel), chapters };
   }
   const preferences: Partial<Preferences> = {};
   if (object(data.preferences)) {
@@ -83,7 +87,11 @@ export function restoreValidatedBackup(imported: ReturnType<typeof validateBacku
     const current = history[slug], chapters: NonNullable<typeof value.chapters> = {};
     for (const entry of [current, value]) if (entry) {
       const positions = { ...entry.chapters };
-      if (!positions[entry.chapter] || Date.parse(entry.readAt) >= Date.parse(positions[entry.chapter].readAt)) positions[entry.chapter] = { fraction: entry.fraction, readAt: entry.readAt };
+      const { chapter, fraction, readAt, panel } = entry;
+      const previous = positions[chapter];
+      if (!previous || Date.parse(readAt) > Date.parse(previous.readAt) || (readAt === previous.readAt && panel && !previous.panel)) {
+        positions[chapter] = { fraction, readAt, ...(panel ? { panel } : {}) };
+      }
       for (const [id, position] of Object.entries(positions)) if (!chapters[id] || Date.parse(position.readAt) > Date.parse(chapters[id].readAt)) chapters[id] = position;
     }
     history[slug] = { ...(!current || Date.parse(value.readAt) > Date.parse(current.readAt) ? value : current), chapters };

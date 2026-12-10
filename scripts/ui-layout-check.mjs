@@ -13,6 +13,8 @@ import * as readingUx from "../src/lib/reading-ux.ts";
 import * as readRetention from "../src/lib/read-retention.ts";
 import * as requestControl from "../src/lib/request-control.ts";
 import * as appUpdatePolicy from "../src/lib/app-update-policy.ts";
+import { DownloadQueue } from "../src/lib/download-queue.ts";
+import { applyDownloadPatch } from "../src/lib/download-ledger.ts";
 import { refreshProgress } from "../src/lib/refresh-progress.ts";
 
 function component(file, extraModules = {}, globals = {}, expose = []) {
@@ -40,13 +42,28 @@ function component(file, extraModules = {}, globals = {}, expose = []) {
     "./refresh-progress": { refreshProgress },
     "../lib/refresh-progress": { refreshProgress },
     "./ui": { color: {}, ui: {}, Icon: "Icon" },
-    "./reader-transfers": {cancelReaderTransfer:()=>false,beginReaderTransfer:()=>({progress(){},finish(){}})},
+    "./reader-transfers": {beginReaderTransfer:(_item,_chapter,stop)=>({stop,progress(){},finish(){}})},
     ...extraModules,
   };
   const exports = {};
-  const script = ts.transpileModule(readFileSync(new URL(file, import.meta.url), "utf8") + expose.map(name=>`\nexport { ${name} };`).join(''), { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  vm.runInNewContext(script, { exports, AbortController, Error, setTimeout, clearTimeout, ...globals, require: name => { if (name.endsWith("/read-retention")) return readRetention; if (name.endsWith("/provider-info")) return providerInfo; if (name.endsWith("/provider-errors")) return providerErrors; if (name.endsWith("/pressable") || name === "./pressable") return {Pressable:"Pressable"}; if (name.endsWith('/download-display')) return downloadDisplay;
-assert.ok(modules[name], name); return modules[name]; } });
+  const loadComponent = (path, target, privateExports = []) => {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8");
+    const script = ts.transpileModule(source + privateExports.map(name => `\nexport { ${name} };`).join(""), { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+    vm.runInNewContext(script, { exports: target, AbortController, Error, setTimeout, clearTimeout, ...globals, require: name => {
+      if (name === "./use-download-coordinator" && !modules[name]) {
+        modules[name] = {};
+        loadComponent("../src/lib/use-download-coordinator.ts", modules[name]);
+      }
+      if (name.endsWith("/read-retention")) return readRetention;
+      if (name.endsWith("/provider-info")) return providerInfo;
+      if (name.endsWith("/provider-errors")) return providerErrors;
+      if (name.endsWith("/pressable") || name === "./pressable") return {Pressable:"Pressable"};
+      if (name.endsWith("/download-display")) return downloadDisplay;
+      assert.ok(modules[name], name);
+      return modules[name];
+    } });
+  };
+  loadComponent(file, exports, expose);
   return { exports, effects, render(name, ...args) { cursor = 0; effects.length = 0; return exports[name](...args); } };
 }
 function nodes(node) { return Array.isArray(node) ? node.flatMap(nodes) : node && typeof node === "object" ? [node, ...nodes(node.props?.children)] : []; }
@@ -58,7 +75,7 @@ function nodes(node) { return Array.isArray(node) ? node.flatMap(nodes) : node &
     'react-native': {AppState:{currentState:'active'}},
     '@react-native-community/netinfo': {fetch:async()=>connection},
     'expo-file-system': {File:class {textSync(){return JSON.stringify({checkedAt:Date.now()});} write(){}},Directory:class {},Paths:{}},
-    '../lib/app-state': {useShelf:()=>({preferences})},
+    '../lib/app-state': {useAutoAppUpdates:()=>preferences.autoAppUpdates !== false},
     '../lib/storage': {ROOT:{create(){}}},
     '../lib/network': {networkGuard:()=>async()=>{}},
     '../lib/app-updates': {installedApp:()=>({version:'2.0.9',architecture:'arm64'})},
@@ -162,7 +179,7 @@ homeFeed(homePage).props.refreshControl.props.onRefresh();
 homePage = drawHome();
 assert.equal(homeProgress(homePage),0,'Home shows determinate progress from the start of manual refresh');
 assert.deepEqual(latestStories(homePage),['first','second'],'cached rows remain visible during the request');
-assert.deepEqual(homeChecks[0].slice(0,2),[false,true],'Home checks saved stories without a full catalog scan');
+assert.equal(homeChecks[0][0],false,'Home asks for a manual release check');
 assert.equal(homePageRequests.filter(request=>request.options.refresh).length,2,'Home refresh reloads both rankings and latest updates');
 await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(homeProgress(drawHome()),75,'the bar stays determinate after chapter checks finish while rankings are pending');
@@ -179,7 +196,7 @@ const exploreShelf = {
 let retryExplore;
 const exploreModules = {
   'expo-router': {router:{}},
-  '../../lib/app-state': {useShelf:()=>exploreShelf},
+  '../../lib/app-state': {useDiscoveryState:()=>exploreShelf},
   '../../lib/parser': {filterDiscovery:items=>items,sortExplore:items=>items},
   '../../lib/explore-session': exploreSessions,
   '../../lib/scraper': {FIRST_PAGE:{page:1}},
@@ -249,8 +266,8 @@ assert.equal(remembered.props.data[0].slug,'first','cached stories remain usable
 assert.equal(remembered.props.refreshControl.props.refreshing,true);
 assert.equal(nodes(revisited.render('ExploreResults',{provider:'asura-test'})).find(node=>node.type==='RefreshBar').props.batchProgress,50,'Explore keeps determinate progress while results are pending after release checks');
 assert.equal(browseRequests.length,5);
-assert.deepEqual(exploreChecks[0].slice(0,2),[false,true],'refreshing Explore manually checks tracked releases');
-assert.equal(exploreChecks[0][2],browseRequests[4].access,'Explore results and chapter checks share metered consent');
+assert.equal(exploreChecks[0][0],false,'refreshing Explore manually checks tracked releases');
+assert.equal(exploreChecks[0][1],browseRequests[4].access,'Explore results and chapter checks share metered consent');
 browseRequests[4].reject(Error('Refresh offline'));
 await new Promise(resolve=>setTimeout(resolve,0));
 remembered=revisitedList();
@@ -265,6 +282,9 @@ const shortSearch=component('../src/app/(tabs)/explore.tsx',exploreModules);
 shortSearch.render('ExploreResults',{provider:'short-test'});const stopShort=shortSearch.effects[1].callback();
 const beforeShortSearch=browseRequests.length;await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(browseRequests.length,beforeShortSearch,'one-character queries do not page through the entire provider catalog');
+const shortList=nodes(shortSearch.render('ExploreResults',{provider:'short-test'})).find(node=>node.type==='FlatList');
+assert.equal(shortList.props.ListEmptyComponent,null,'typing a short query does not show a no-results warning');
+assert.ok(!nodes(shortList.props.ListFooterComponent).some(node=>node.props?.children==='You’ve reached the end'));
 stopShort();
 
 const summary = component("../src/components/expandable-summary.tsx");
@@ -305,12 +325,14 @@ const story = { url: 'https://asurascans.com/comics/example', slug: 'example', t
 const requested = [];
 const estimateCalls = [];
 const positions = {example:{chapter:"2",fraction:0.6,chapters:{"1":{fraction:0.4},"2":{fraction:0.6}}}};
-const shelf = { catalog: [story], read: {example:{}}, saved: {}, preferences: {}, downloads: [], detailsLoading: [], notice: '', downloadBusy: () => false, startDownload: (_, selection) => {requested.push(selection);return true;}, setReadStatus(slug, ids, value) {const ledger={...shelf.read[slug]};for (const id of ids) {if(value) ledger[id]='read';else {delete ledger[id];positions[slug].chapters[id].fraction=0;}}shelf.read={...shelf.read,[slug]:ledger};} };
+const shelf = { catalog: [story], read: {example:{}}, saved: {}, preferences: {}, downloads: [], detailsLoading: [], notice: '', downloadBusy: () => false, startDownload: (_, selection) => {requested.push(selection);return true;}, setReadStatus(slug, ids, value) {const ledger={...shelf.read[slug]};for (const id of ids) {if(value) ledger[id]='read';else {delete ledger[id];positions[slug].chapters[id].fraction=0;}}shelf.read={...shelf.read,[slug]:ledger};return value ? undefined : positions;} };
 const chapterSheets = [], readNowChoices = [];
+let chapterRouteFilter, partialPanels = [], downloadDrawerOpens = 0;
 const details = component('../src/app/series/[slug].tsx', {
-  'expo-router': {useLocalSearchParams: () => ({slug:'example'}), useFocusEffect: () => {}, router: {}},
+  'expo-router': {useLocalSearchParams: () => ({slug:'example',filter:chapterRouteFilter}), useFocusEffect: () => {}, router: {}},
   '../../lib/parser': parser,
-  '../../lib/storage': {readingHistory: () => positions, chapterIntact:()=>true, chapterReadState:()=>({files:[]})},
+  '../../lib/release-policy': releasePolicy,
+  '../../lib/storage': {readingHistory: () => positions, chapterIntact:()=>true, chapterReadState:()=>({files:partialPanels,complete:false})},
   '../../lib/app-state': {useShelf: () => shelf,useDownloads:()=>shelf.downloads},
   '../../lib/library-tools': {estimateDownload: (...args) => {estimateCalls.push(args);return {bytes:1};}, formatBytes: () => '1 MB', freeBytes: () => 1000},
   '../../components/ui': {color: {}, ui: {}, Cover: 'Cover', Icon: 'Icon', Chip: 'Chip'},
@@ -320,7 +342,7 @@ const details = component('../src/app/series/[slug].tsx', {
   '../../components/use-reader-navigation': {useReaderNavigation:()=>({go:id=>readNowChoices.push(id)})},
   '../../components/story-options': {ReadingListAction: 'ReadingListAction', ReleaseActions: 'ReleaseActions'},
   '../../components/download-list': {DownloadList: 'DownloadList'},
-  '../../components/download-drawer': {useDownloadDrawer:()=>()=>{}},
+  '../../components/download-drawer-context': {useDownloadDrawer:()=>()=>{downloadDrawerOpens++;}},
   '../../components/expandable-summary': {ExpandableSummary: 'Summary'},
   '../../components/action-sheet': {useActionSheet: () => (...args) => chapterSheets.push(args)},
 });
@@ -370,6 +392,20 @@ row('3').find(node=>node.props?.onLongPress).props.onPress();
 assert.equal(chapterSheets.at(-1)[0],'Provider access required');
 assert.ok(!chapterSheets.at(-1)[2].some(action=>action.text==='Read now'),'restricted chapters never offer an unavailable download');
 shelf.catalog=[story];
+shelf.updates={example:['2']};
+header().find(node=>node.props?.accessibilityLabel==='Search chapters').props.onChangeText('1');
+chapterRouteFilter='new';
+list();
+assert.deepEqual([...list().props.data],['2'],'a release link skips older unread chapters');
+chapterRouteFilter=undefined;
+list();
+shelf.downloads=[{series:story,selection:'2',chapters:['2'],status:'paused'}];
+row('2').find(node=>node.props?.accessibilityLabel==='Chapter 2, download paused').props.onPress();
+assert.equal(downloadDrawerOpens,1,'a paused chapter without saved panels opens its controls');
+partialPanels=['file:///saved.webp'];
+row('2').find(node=>node.props?.accessibilityLabel==='Chapter 2, download paused').props.onPress();
+assert.deepEqual(readNowChoices,['2','2'],'saved panels remain readable during a pause');
+shelf.downloads=[];partialPanels=[];
 console.log('Chapter long-press range selection, Read now and contextual unavailable actions passed');
 
 
@@ -385,6 +421,8 @@ let route='/series/example', settings={source:'vortex',mobileData:'ask',autoSync
 const nativeControls={backgroundTransfers:null};
 const automaticQueued=[], localDeletions=[];
 let catalogHydrations=0, nativePoll;
+let deferAutomatic, automaticSignal, finishAutomatic, manualConsent, manualStarts=0;
+const catalogScopes=[];
 let resolveNetwork;
 const provider = component('../src/lib/app-state.tsx', {
   'expo-router': {usePathname:()=>route},
@@ -392,12 +430,22 @@ const provider = component('../src/lib/app-state.tsx', {
   '@react-native-community/netinfo': {__esModule:true,default:{fetch:()=>new Promise(resolve=>{resolveNetwork=resolve;})}},
   './parser': parser,
   './release-policy': releasePolicy,
-  './storage': {catalogMetadata:()=>[story],loadCatalogAsync:async()=>{catalogHydrations++;return [story];},loadCatalog:()=>[story],loadPreferences:()=>settings,savePreferences:value=>{settings=value;},savedStories:()=>({example:{bookmarked:true,autoDownload:true,autoDownloadBaseline:['1']}}),readChapters:()=>({}),releaseUpdates:()=>({example:['2']}),loadDownloads:()=>[],deleteChapters:(...args)=>localDeletions.push(args)},
-  './scraper': {refreshSeries:(_item,_guard,signal)=>{detailsSignal=signal;return new Promise((_,reject)=>{rejectDetails=reject;});},syncCatalog:()=>new Promise((_,reject)=>{rejectSync=reject;})},
+  './storage': {catalogMetadata:()=>[story],loadCatalogAsync:async(_signal,slugs)=>{catalogHydrations++;catalogScopes.push(slugs && [...slugs]);return [story];},loadCatalog:()=>[story],loadPreferences:()=>settings,savePreferences:value=>{settings=value;},savedStories:()=>({example:{bookmarked:true,autoDownload:true,autoDownloadBaseline:['1']}}),readChapters:()=>({}),releaseUpdates:()=>({example:['2']}),loadDownloads:()=>[],deleteChapters:(...args)=>localDeletions.push(args)},
+  './scraper': {refreshSeries:(_item,_guard,signal)=>{detailsSignal=signal;return new Promise((_,reject)=>{rejectDetails=reject;});}},
   './network': {networkGuard:()=>async()=>{},NetworkPaused:class extends Error{}},
   './network-policy': {...networkPolicy,connectionLabel:()=>({label:'Offline'})},
-  './releases': {removeLegacyReleaseSchedule:async()=>{}},
-  './download-queue': {restoredDownloads:()=>[],DownloadQueue:class {jobs=[];isBusy(){return false;}pause(){}enqueue(...args){automaticQueued.push(args);} }},
+  './releases': {configureBackgroundReleaseChecks:async()=>{},refreshTrackedReleases:(guard,_warn,signal)=>{
+    if(deferAutomatic) {
+      automaticSignal=signal;
+      return new Promise((_,reject)=>{finishAutomatic=()=>reject(Error('Automatic scan stopped'));});
+    }
+    manualStarts++;
+    return new Promise((_,reject)=>{
+      rejectSync=reject;
+      if(manualConsent) void guard().catch(reject);
+    });
+  }},
+  './download-queue': {DownloadQueue:class {jobs=[];readers=new Map();isBusy(){return false;}isCancelling(){return false;}canPrefetchReader(){return true;}pause(){}enqueue(...args){automaticQueued.push(args);} }},
   './request-control': requestControl,
   './background-downloads': nativeControls,
   './library-tools': {},
@@ -428,6 +476,26 @@ const lateSync=app().sync();navigate('/explore');rejectSync(Error('Old source wa
 assert.equal(app().notice,'',"an older screen's sync cannot republish its warning after navigation");
 const providerSync=app().sync();rejectSync(Error('Vortex unavailable'));await providerSync;
 assert.equal(app().notice,'Vortex unavailable');
+settings.autoSync=true;
+deferAutomatic=true;
+const automaticRefresh=app().sync(true);
+deferAutomatic=false;
+let consentChecks=0;
+manualConsent=async()=>{consentChecks++;throw Error('Network consent declined');};
+const startsBeforePull=manualStarts;
+const manualRefresh=app().sync(false,manualConsent);
+const overlappingPull=app().sync(false,manualConsent);
+assert.equal(automaticSignal.aborted,true,'pulling aborts the automatic provider scan');
+assert.equal(app().refreshing,true,'manual refresh shows feedback while the automatic scan drains');
+assert.equal(manualStarts,startsBeforePull);
+finishAutomatic();
+await Promise.all([automaticRefresh,manualRefresh,overlappingPull]);
+assert.equal(manualStarts,startsBeforePull+1,'overlapping pulls share one manual run');
+assert.equal(consentChecks,1,'the manual network guard remains in effect');
+assert.equal(app().refreshing,false);
+assert.equal(app().notice,'Network consent declined');
+manualConsent=undefined;
+settings.autoSync=false;
 app().updatePreferences({source:'asura'});app();provider.effects[0].callback();
 assert.equal(app().notice,'','changing providers clears the previous provider warning');
 app().updatePreferences({sort:'rating',hideLiked:true});app().updatePreferences({source:'vortex'});
@@ -481,32 +549,46 @@ const feed=component('../src/components/release-feed.tsx',{
 const feedNodes=nodes(feed.render('ReleaseFeed',{}));
 assert.equal(feedNodes.filter(node=>node.type==='Pressable'&&node.props?.accessibilityLabel?.includes('new chapter')).length,2,'the feed groups releases into one row per story');
 const feedStory=feedNodes.find(node=>node.props?.accessibilityLabel==='Example, 1 new chapter');assert.ok(feedStory,'read chapters and duplicate releases are excluded');
-feedStory.props.onPress();assert.equal(releaseRoutes.at(-1).params.filter,'unread');
+feedStory.props.onPress();assert.equal(releaseRoutes.at(-1).params.filter,'new');
 console.log('Auto-download icon, release alert proposal, grouped feed and unread navigation checks passed');
 
 const readerSheets=[], readerRoutes=[], readerFetches=[];
-const readerSaved=new Set(['1']);let readerFocus, navigationAppEvent;
-const readerShelf={connection:{label:'Wi-Fi'},preferences:{readerContinuous:true,readerPrefetch:true},fetchReaderChapter:(slug,chapter,automatic,signal,progress)=>new Promise((resolve,reject)=>{
-  readerFetches.push({slug,chapter,automatic,signal,progress,reject,resolve:()=>{readerSaved.add(chapter);resolve();}});
+const readerSaved=new Set(['1']);let readerFocus, navigationAppEvent, navigationFileChecks=0;
+const readerShelf={connection:{label:'Wi-Fi'},preferences:{readerPrefetch:true},fetchReaderChapter:(slug,chapter,automatic,signal,progress,{onReadable}={})=>new Promise((resolve,reject)=>{
+  readerFetches.push({slug,chapter,automatic,signal,progress,reject,onReadable,resolve:()=>{readerSaved.add(chapter);resolve();}});
   signal.addEventListener('abort',()=>reject(Object.assign(new Error('Cancelled'),{name:'AbortError'})),{once:true});
 })};
 const readerNavigation=component('../src/components/use-reader-navigation.ts',{
   'react-native':{AppState:{currentState:'active',addEventListener:(_name,callback)=>{navigationAppEvent=callback;return {remove(){}};}}},
-  'expo-router':{router:{replace:route=>readerRoutes.push(route),push:route=>readerRoutes.push({...route,pushed:true})},useFocusEffect:callback=>{readerFocus=callback;}},
+  'expo-router':{router:{push:route=>readerRoutes.push({...route,pushed:true})},useFocusEffect:callback=>{readerFocus=callback;}},
   '../lib/app-state':{useShelf:()=>readerShelf,useDownloads:()=>readerShelf.downloads || []},
-  '../lib/storage':{chapterIntact:(_,chapter)=>readerSaved.has(chapter),chapterReadState:()=>({files:[],total:0,complete:false})},
+  '../lib/storage':{chapterReadState:(_,chapter)=>{navigationFileChecks++;return {files:[],total:0,complete:readerSaved.has(chapter)};}},
   '../lib/parser':parser,
   './action-sheet':{useActionSheet:()=>(...args)=>readerSheets.push(args)},
   './use-source-retry':{useSourceRetry:()=>()=>{}},
 });
-const readerNav=()=>readerNavigation.render('useReaderNavigation','example','Example','2');
-let nav=readerNav();const leaveReader=readerFocus();
+const readerNav=()=>readerNavigation.render('useReaderNavigation','example','Example',{
+  next:'2',onOpen:(chapter,previous)=>readerRoutes.push({params:{chapter,entry:previous?'end':'start'}}),
+});
+let nav=readerNav();let leaveReader=readerFocus();
+readerShelf.catalog=[story];
+nav=readerNav();
+nav.go('1');
+assert.equal(readerRoutes.at(-1).params.chapter,'1');
+assert.equal(navigationFileChecks,0,'opening a cataloged saved chapter leaves the file check to the reader');
+readerRoutes.length=0;
+delete readerShelf.catalog;
+nav=readerNav();
 nav.go('2');assert.equal(readerFetches.length,0,'missing manual navigation requests consent first');
 readerSheets.at(-1)[2].find(action=>action.text==='Download and read').onPress();
 await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerFetches[0].automatic,false);assert.equal(readerRoutes.length,0,'reader stays put until saved');
-readerFetches[0].resolve();await new Promise(resolve=>setTimeout(resolve,0));
+readerFetches[0].onReadable();
 assert.equal(readerRoutes.at(-1).params.chapter,'2');assert.equal(readerRoutes.at(-1).params.entry,'start');
+leaveReader();assert.equal(readerFetches[0].signal.aborted,false,'opening the reader leaves the handed-off transfer running');
+readerFetches[0].resolve();await new Promise(resolve=>setTimeout(resolve,0));
+assert.equal(readerRoutes.length,1,'finishing the transfer does not open the chapter twice');
+nav=readerNav();leaveReader=readerFocus();
 readerSaved.delete('2');readerFetches.length=0;
 nav=readerNav();nav.prefetch(.7);nav.prefetch(.8);await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerFetches.length,1,'prefetch does not launch duplicate writers');assert.equal(readerFetches[0].automatic,true);
@@ -517,26 +599,26 @@ assert.equal(readerRoutes.at(-1).params.entry,'end','continuous backward navigat
 nav=readerNav();nav.go('1',false,true);await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerRoutes.at(-1).params.entry,'end','the Previous button also lands at the final panels');
 const inPlace=[];const routesBeforeInPlace=readerRoutes.length;
-nav=readerNavigation.render('useReaderNavigation','example','Example','2',undefined,false,(id,end)=>inPlace.push({id,end}));
+nav=readerNavigation.render('useReaderNavigation','example','Example',{next:'2',onOpen:(id,end)=>inPlace.push({id,end})});
 nav.go('1',false,true);await new Promise(resolve=>setTimeout(resolve,0));
 assert.deepEqual(inPlace,[{id:'1',end:true}]);
 assert.equal(readerRoutes.length,routesBeforeInPlace,'continuous navigation reuses the existing WebView without replacing the route');
-readerShelf.preferences.readerContinuous=false;nav=readerNav();const routesBefore=readerRoutes.length;nav.go('1',true);
-assert.equal(readerRoutes.length,routesBefore,'continuous navigation can be disabled');
-readerShelf.preferences.readerContinuous=true;readerSaved.delete('2');nav=readerNav();nav.go('2');readerSheets.at(-1)[2].find(action=>action.text==='Download and read').onPress();await new Promise(resolve=>setTimeout(resolve,0));
+const routesBefore=readerRoutes.length;
+readerSaved.delete('2');nav=readerNav();nav.go('2');readerSheets.at(-1)[2].find(action=>action.text==='Download and read').onPress();await new Promise(resolve=>setTimeout(resolve,0));
 leaveReader();assert.ok(readerFetches.at(-1).signal.aborted,'leaving the reader aborts its writer');await new Promise(resolve=>setTimeout(resolve,0));
+readerFetches.at(-1).onReadable();
 assert.equal(readerRoutes.length,routesBefore,'an aborted download never navigates after leaving');
 const originalReaderFetch=readerShelf.fetchReaderChapter;
 const delayedReaderRequests=[];
 readerShelf.fetchReaderChapter=(_slug,id,_automatic,signal)=>new Promise(resolve=>delayedReaderRequests.push({signal,resolve:()=>{if(!signal.aborted)readerSaved.add(id);resolve();}}));
-nav=readerNavigation.render('useReaderNavigation','example','Example','8',undefined,true);
+nav=readerNavigation.render('useReaderNavigation','example','Example');
 const blurSlowReader=readerFocus();
 nav.go('8',true);await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerNav().busy,true);
 blurSlowReader();readerNav();readerFocus();
 assert.equal(readerNav().busy,false,'returning after cancellation cannot leave a stuck reader spinner');
 const beforeSlowRoutes=readerRoutes.length;
-nav=readerNavigation.render('useReaderNavigation','example','Example','8',undefined,true);
+nav=readerNavigation.render('useReaderNavigation','example','Example');
 nav.go('8',true);await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(delayedReaderRequests.length,1,'replacement reader request waits for the cancelled writer to drain');
 delayedReaderRequests[0].resolve();await new Promise(resolve=>setTimeout(resolve,0));
@@ -545,11 +627,11 @@ assert.equal(readerRoutes.length,beforeSlowRoutes,'an old request cannot navigat
 delayedReaderRequests[1].resolve();await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerRoutes.length,beforeSlowRoutes+1,'the new request can open the chapter normally');
 readerShelf.read={example:{'8':'read'}};
-nav=readerNavigation.render('useReaderNavigation','example','Example','8',undefined,true);
+nav=readerNavigation.render('useReaderNavigation','example','Example');
 nav.go('8');await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerRoutes.at(-1).params.entry,'start','Read again starts at the beginning of a completed chapter');
 readerShelf.fetchReaderChapter=originalReaderFetch;readerSaved.delete("8");delete readerShelf.read;
-console.log('Reader download consent, prefetch deduplication, continuous settings and cancellation checks passed');
+console.log('Reader download consent, prefetch deduplication, continuous navigation and cancellation checks passed');
 
 let readerNetwork={type:'wifi',isConnected:true,details:{isConnectionExpensive:false}}, closeReaderWriter;
 const directReaderCalls=[], readerDeletions=[], readerPriority=[];let readerStopError;
@@ -560,11 +642,18 @@ const readerProvider=component('../src/lib/app-state.tsx',{
   'react-native':{AppState:{currentState:'active'}},
   '@react-native-community/netinfo':{__esModule:true,default:{fetch:async()=>readerNetwork}},
   './parser':parser,'./release-policy':releasePolicy,
-  './storage':{catalogMetadata:()=>[readerStory],loadCatalogAsync:async()=>[readerStory],loadPreferences:()=>({source:'asura',deleteAfterReading:true,autoDownloadLimitMB:2048}),savedStories:()=>({}),readChapters:()=>({example:{'1':new Date(Date.now()-25*3600_000).toISOString()}}),releaseUpdates:()=>({}),loadDownloads:()=>[],localChapters:()=>['1'],chapterIntact:(_,chapter)=>intactReaderChapters.has(chapter),deleteChapters:(...args)=>readerDeletions.push(args)},
-  './scraper':{downloadChapters:async(...args)=>{await args[3]();directReaderCalls.push(args);await new Promise(resolve=>{closeReaderWriter=resolve;});requestControl.throwIfAborted(args[4]);intactReaderChapters.add(args[1]);}},
+  './storage':{catalogMetadata:()=>[readerStory],loadCatalogAsync:async()=>[readerStory],loadPreferences:()=>({source:'asura',deleteAfterReading:true,autoDownloadLimitMB:2048}),savedStories:()=>({}),readChapters:()=>({example:{'1':new Date(Date.now()-25*3600_000).toISOString()}}),releaseUpdates:()=>({}),loadDownloads:()=>[],saveDownloadStop(){},patchDownloads:()=>true,localChapters:()=>['1'],chapterIntact:(_,chapter)=>intactReaderChapters.has(chapter),deleteChapters:(...args)=>readerDeletions.push(args)},
+  './scraper':{downloadChapters:async(_item,chapter,_progress,guard,options)=>{await guard();directReaderCalls.push(options);await new Promise(resolve=>{closeReaderWriter=resolve;});requestControl.throwIfAborted(options.signal);intactReaderChapters.add(chapter);}},
   './network':{networkGuard:()=>async()=>{},NetworkPaused:class extends Error{}},
   './network-policy':{...networkPolicy,connectionLabel:()=>({label:'Wi-Fi'})},
-  './releases':{requestReleasePermission:async()=>true},'./download-queue':{restoredDownloads:()=>[],DownloadQueue:class{jobs=[];blocked=false;stopReaderPrefetch(){this.blocked=true;}canPrefetchReader(){return !this.blocked;}pause(){this.blocked=true;this.jobs.forEach(job=>job.status='paused');}isBusy(){return false;}async holdForReader(){readerPriority.push('hold');return ()=>readerPriority.push('release');}}},
+  './releases':{requestReleasePermission:async()=>true},
+  './download-queue':{DownloadQueue:class extends DownloadQueue {
+    async withReader(run) {
+      readerPriority.push('hold');
+      try { return await super.withReader(run); }
+      finally { readerPriority.push('release'); }
+    }
+  }},
   './request-control':requestControl,'./background-downloads':{transferStates:()=>({}),stopTransfer:async()=>{if(readerStopError)throw readerStopError;}},
   './library-tools':{freeBytes:()=>1024**3,libraryBytesAsync:async()=>0},
 });
@@ -574,7 +663,7 @@ const directDownload=readerApp().fetchReaderChapter('example','2',true,directSig
 const duplicateDownload=readerApp().fetchReaderChapter('example','2',true,directSignal.signal,()=>{});
 await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(directReaderCalls.length,1,'the app enforces a single reader writer per story');
-assert.equal(directReaderCalls[0][10],false,'reader transfer cannot replace Android queue plans');
+assert.equal(directReaderCalls[0].transfer,'inline','reader transfer cannot replace Android queue plans');
 assert.equal(readerApp().downloadBusy('example'),true);
 assert.equal(await readerApp().removeDownloads(readerStory,[],true),false,'deletion is blocked while a reader writer is active');
 assert.equal(await readerApp().removeDownloads(readerStory,['1']),true,'reader prefetch only protects the chapter it is writing');
@@ -645,7 +734,7 @@ recentNodes().find(node=>node.props?.accessibilityLabel==='Clear search').props.
 assert.equal(exploreSessions.exploreQuery('recent-test'),'');
 console.log('Chapter jump, restricted state, per-provider recents and queue drawer checks passed');
 
-const resumeNavigation=readerNavigation.render('useReaderNavigation','example','Example',undefined,undefined,true);
+const resumeNavigation=readerNavigation.render('useReaderNavigation','example','Example');
 const stopResume=readerFocus();resumeNavigation.go('1');await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerRoutes.at(-1).pushed,true,'Home pushes the reader so Back returns to Home');
 assert.equal(readerRoutes.at(-1).params.entry,undefined,'Home resume preserves the saved position');stopResume();
@@ -660,7 +749,7 @@ assert.ok(translatedCard.some(node=>node.type==='Text'&&JSON.stringify(node.prop
 console.log('Home resume navigation and source/language card checks passed');
 
 // The reader prepares exactly two ahead sequentially, not two concurrent writers.
-let twoAhead=readerNavigation.render('useReaderNavigation','example','Example','8',undefined,false,undefined,'9');
+let twoAhead=readerNavigation.render('useReaderNavigation','example','Example',{next:'8',afterNext:'9'});
 readerNavigation.effects.find(effect=>effect.deps?.[0]==='8').callback();
 const stopTwo=readerFocus();const beforeTwo=readerFetches.length, preparedAhead=[];
 const buffered=twoAhead.prefetch(.7,id=>preparedAhead.push(id));
@@ -678,7 +767,7 @@ stopTwo();
 let retryRevision=1,retryFocus,replayed=0;const verificationRoutes=[];
 const verifiedRetry=component('../src/components/use-source-retry.ts',{
   'expo-router':{router:{push:route=>verificationRoutes.push(route)},useFocusEffect:callback=>{retryFocus=callback;}},
-  '../lib/app-state':{useShelf:()=>({sourceSessionRevision:retryRevision})},
+  '../lib/app-state':{useSourceSessionRevision:()=>retryRevision},
 });
 const beginVerify=()=>{const start=verifiedRetry.render('useSourceRetry',()=>replayed++);verifiedRetry.effects.forEach(effect=>effect.callback());return start;};
 let verify=beginVerify();retryFocus();verify();verify();assert.equal(verificationRoutes.length,1,'rapid taps cannot stack duplicate verification screens');assert.equal(verificationRoutes.at(-1),'/verify-source');
@@ -701,7 +790,7 @@ const updateModules={
  'react-native':{AppState:updateAppState},
  '@react-native-community/netinfo':{__esModule:true,default:{fetch:async()=>updateNetwork,addEventListener:()=>()=>{}}},
  'expo-file-system':{File:class{textSync(){return updateCache;}write(text){updateCache=text;}},Directory:class{exists=false;},Paths:{cache:'file:///cache/'}},
- '../lib/app-state':{useShelf:()=>({preferences:updatePreferences})},
+ '../lib/app-state':{useAutoAppUpdates:()=>updatePreferences.autoAppUpdates !== false},
  '../lib/storage':{ROOT:{create(){}}},'../lib/network':{networkGuard:()=>async()=>{updateConsent++;}},
  '../lib/app-updates':{installedApp:()=>installedUpdate},'../lib/app-update-policy':updatePolicy,
 };
@@ -825,14 +914,14 @@ assert.equal(installationCalls.length,installsBeforeBlur,'an update finishing be
 assert.ok(blurredView().some(node=>node.props?.children==='Install update'),'the verified download remains ready for later installation');
 console.log('Update downloads finishing outside the update screen never interrupt reading');
 
-const retryPrefetch=readerNavigation.render('useReaderNavigation','retry-story','Retry story','10');
+const retryPrefetch=readerNavigation.render('useReaderNavigation','retry-story','Retry story',{next:'10'});
 readerNavigation.effects.find(effect=>effect.deps?.[0]==='10').callback();
 const stopRetryPrefetch=readerFocus();
 const failedPrefetch=retryPrefetch.prefetch(.75);await new Promise(resolve=>setTimeout(resolve,0));
 readerFetches.at(-1).reject(Error('Waiting for Wi-Fi'));await failedPrefetch;
 assert.equal(retryPrefetch.prefetch(.8),undefined,'failed speculative downloads have a cooldown instead of retrying on every scroll');
 readerShelf.connection={label:'Wi-Fi'};
-const recoveredPrefetch=readerNavigation.render('useReaderNavigation','retry-story','Retry story','10');
+const recoveredPrefetch=readerNavigation.render('useReaderNavigation','retry-story','Retry story',{next:'10'});
 readerNavigation.effects.find(effect=>effect.deps?.[0]==='Wi-Fi').callback();
 const beforeRetry=readerFetches.length;
 const retriedPrefetch=recoveredPrefetch.prefetch(.8);await new Promise(resolve=>setTimeout(resolve,0));
@@ -924,18 +1013,19 @@ compactNodes.find(node=>node.props?.accessibilityLabel==='Retry Example').props.
 assert.deepEqual(queueActions.at(-1),['resume','example']);
 console.log('Compact download controls preserve labels, actions, error details and stop confirmation');
 const readerWrites=[], readerCompletions=[], readerScripts=[], readerFocusEffects=[], chromeVisibility=[];
+const readerChapterReads = [];
 const readerLifecycle={currentState:'active',addEventListener:(_name,callback)=>{readerLifecycle.callback=callback;return {remove(){}};}};
 let readerHistory={example:{chapter:'1',fraction:0.4,chapters:{'1':{fraction:0.4},'2':{fraction:0.7}}}};
 const chapterView=component('../src/app/reader/[slug]/[chapter].tsx',{
   'react-native':{View:'View',Text:'Text',ScrollView:'ScrollView',ActivityIndicator:'ActivityIndicator',Animated:{},AppState:readerLifecycle},
   'react-native-webview':{WebView:'WebView'},
   'expo-router':{router:{},Stack:{Screen:'Screen'},useFocusEffect:callback=>readerFocusEffects.push(callback)},
-  '../../../lib/storage':{chapterReadState:()=>({files:['file:///1.webp','file:///2.webp'],total:2,complete:true}),chapterDirectory:()=>({uri:'file:///reader'}),chapterFiles:()=>['file:///1.webp','file:///2.webp'],novelChapter:()=>null,localChapters:()=>['1','2'],chapterIntact:()=>true,readingHistory:()=>readerHistory,savePosition:(...args)=>readerWrites.push(args)},
+  '../../../lib/storage':{chapterReadState:(_slug,id)=>{readerChapterReads.push(id);return {files:['file:///1.webp','file:///2.webp'],total:2,complete:true};},chapterDirectory:()=>({uri:'file:///reader'}),chapterFiles:()=>['file:///1.webp','file:///2.webp'],novelChapter:()=>null,localChapters:()=>['1','2'],chapterIntact:()=>true,readingHistory:()=>readerHistory,savePosition:(...args)=>readerWrites.push(args)},
   '../../../lib/parser':parser,
   '../../../lib/reader-html':{readerHtml:()=>'<html/>',readerChapterHtml:()=>'<section/>'},
   '../../../lib/reader-controls':{readerControls:null},
   '../../../components/ui':{ui:{},color:{},Icon:'Icon'},
-  '../../../lib/app-state':{useDownloads:()=>[],useShelf:()=>({preferences:{readerContinuous:true},read:{},catalog:[{...story,chapterIds:['1','2','3']}],saved:{},detailsLoading:[],detailsErrors:{},loadDetails:()=>{},cancelDetails:()=>{},leaveChapter:()=>{},completeChapter:(...args)=>readerCompletions.push(args)})},
+  '../../../lib/app-state':{useDownloads:()=>[],useShelf:()=>({preferences:{},read:{},catalog:[{...story,chapterIds:['1','2','3']}],saved:{},detailsLoading:[],detailsErrors:{},loadDetails:()=>{},cancelDetails:()=>{},leaveChapter:()=>{},completeChapter:(...args)=>readerCompletions.push(args)})},
   '../../../components/download-drawer-context':{useDownloadDrawer:()=>()=>{}},
   '../../../components/action-sheet':{useActionSheet:()=>()=>{}},
   '../../../components/use-reader-navigation':{useReaderNavigation:()=>({prefetch(){},cancel:async()=>{}})},
@@ -947,6 +1037,11 @@ readerWeb.props.ref.current={injectJavaScript:script=>readerScripts.push(script)
 readerFocusEffects.forEach(callback=>callback());
 const message=data=>readerWeb.props.onMessage({nativeEvent:{data:JSON.stringify(data)}});
 readerWeb.props.onLoadEnd();
+assert.equal(readerChapterReads.filter(id=>id==='1').length,1,'opening an intact chapter uses the same snapshot for its initial WebView load');
+const readsBeforeControls = readerChapterReads.length;
+message({chapter:'2',controls:'hide'});
+assert.equal(chromeVisibility.at(-1),true);
+assert.equal(readerChapterReads.length,readsBeforeControls,'reader chrome messages do not scan a neighboring chapter');
 message({chapter:'1',fraction:0.5});
 assert.deepEqual(readerWrites.at(-1),['example','1',0.5],'progress writes work without a native event timestamp');
 message({chapter:'1',fraction:0.6});
@@ -954,6 +1049,11 @@ readerLifecycle.currentState='background';readerLifecycle.callback('background')
 assert.deepEqual(readerWrites.at(-1),['example','1',0.6],'backgrounding flushes the latest debounced progress');
 message({chapter:'1',fraction:1,complete:true,snapshot:true});
 assert.deepEqual(readerCompletions.at(-1),['example','1'],'a completion immediately before backgrounding is retained by its snapshot');
+const writesAfterSnapshot=readerWrites.length;
+message({chapter:'1',fraction:1,complete:true,snapshot:true});
+assert.equal(readerWrites.length,writesAfterSnapshot,'identical crash-safe snapshots do not rewrite history');
+message({chapter:'1',fraction:1,panel:{index:1,offset:.5},snapshot:true});
+assert.deepEqual(structuredClone(readerWrites.at(-1)),['example','1',1,{index:1,offset:.5}],'a changed panel anchor is saved even if the fraction is unchanged');
 readerLifecycle.currentState='active';readerLifecycle.callback('active');
 assert.equal(chromeVisibility.at(-1),false,'returning to the app restores visible reader controls');
 message({chapter:'1',fraction:0.65});message({activeChapter:'2'});
@@ -969,14 +1069,16 @@ nativeControls.backgroundTransfers={};
 const pollQueue=app().downloadQueue;
 const pollingJob={series:story,native:true,status:'downloading',progress:0.1,completedChapters:0};
 pollQueue.jobs=[pollingJob];pollQueue.pump=()=>{};
-pollQueue.reconcileNative=()=>{pollingJob.progress=0.2;};
+pollQueue.reconcileNative=()=>{pollingJob.progress=0.2;return new Set();};
 const beforeHydration=catalogHydrations;
 app();const stopNativePoll=provider.effects.find(effect=>effect.deps?.length===2&&effect.deps[0]===pollQueue).callback();
+nativePoll();
 await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(catalogHydrations,beforeHydration,'percentage-only updates never rescan the entire library');
-pollQueue.reconcileNative=()=>{pollingJob.completedChapters=1;};
+pollQueue.reconcileNative=()=>{pollingJob.completedChapters=1;return new Set([story.slug]);};
 nativePoll();await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(catalogHydrations,beforeHydration+1,'finishing a chapter refreshes its saved-file state');
+assert.deepEqual(catalogScopes.at(-1),[story.slug],'download completion reads only the affected story folder');
 stopNativePoll();pollQueue.jobs=[];
 console.log('Native progress polling avoids library scans until chapter or transfer state changes');
 let closingClock=0;
@@ -1031,29 +1133,36 @@ const transferNotices=[];let stoppedReaderTransfers=0;
 const transfersModule=component('../src/lib/reader-transfers.ts',{
   './background-downloads':{backgroundTransfers:{readerProgress:async(...args)=>transferNotices.push(args)}},
 });
-const chapterTransfer=transfersModule.render('beginReaderTransfer',story,'2',()=>stoppedReaderTransfers++);
-const transferStore=transfersModule.exports.readerTransfers;
+const bulk={series:story,selection:'1',status:'paused',message:'Paused',progress:0};
+const transferStore=new DownloadQueue([bulk],async()=>{});
+const reader={chapter:'2'};
+transferStore.readers.set(story.slug,reader);
+const chapterTransfer=transfersModule.render('beginReaderTransfer',story,'2',()=>stoppedReaderTransfers++,job=>{reader.indicator=job;transferStore.publishView();});
 assert.equal(transferStore.getSnapshot()[0].reader,true,'reader downloads join shared indicators without entering the persisted bulk queue');
+assert.equal(transferStore.getSnapshot().length,1,'reader progress replaces the bulk row for the same story');
+assert.equal(transferStore.jobs[0].reader,undefined);
 const statusBeforeProgress=transferStore.getStatusSnapshot();
 chapterTransfer.progress('Chapter 2 · 1/2 pages',0.5);
 assert.equal(transferStore.getSnapshot()[0].progress,0.5);
 assert.equal(transferStore.getStatusSnapshot(),statusBeforeProgress,'panel progress does not rerender status-only library subscribers');
-assert.equal(transfersModule.render('cancelReaderTransfer','example'),true);
+chapterTransfer.stop();
+chapterTransfer.stop();
 assert.equal(stoppedReaderTransfers,1);
 assert.equal(transferStore.getSnapshot()[0].status,'cancelling');
 chapterTransfer.finish();chapterTransfer.progress('Late callback',0.9);
+transferStore.readers.delete(story.slug);transferStore.publishView();
 await new Promise(resolve=>setTimeout(resolve,0));
-assert.equal(transferStore.getSnapshot().length,0);
+assert.deepEqual(transferStore.getSnapshot(),transferStore.jobs);
 assert.equal(transferNotices.at(-1)[4],true,'notification updates finish with dismissal, never a resurrected late progress notification');
 
 readerSaved.delete('mobile-chapter');readerShelf.connection={label:'Mobile data',warning:true};
-nav=readerNavigation.render('useReaderNavigation','example','Example',undefined,undefined,true);readerFocus();
+nav=readerNavigation.render('useReaderNavigation','example','Example');readerFocus();
 const confirmationsBeforeMobile=readerSheets.length;
 nav.go('mobile-chapter');await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(readerSheets.length,confirmationsBeforeMobile,'cellular reading uses one connection confirmation instead of stacking a generic download confirmation');
 const mobileRequest=readerFetches.at(-1);
 mobileRequest.progress('Saving panels',0.5);
-assert.equal(readerNavigation.render('useReaderNavigation','example','Example',undefined,undefined,true).progress,0.5,'reader buttons expose actual numeric download progress');
+assert.equal(readerNavigation.render('useReaderNavigation','example','Example').progress,0.5,'reader buttons expose actual numeric download progress');
 mobileRequest.resolve();await new Promise(resolve=>setTimeout(resolve,0));
 readerShelf.connection={label:'Wi-Fi'};
 
@@ -1077,7 +1186,7 @@ const resumeShortcut=component('../src/components/reading-shortcut.tsx',{
   '../lib/storage':{readingHistory:()=>({example:{chapter:'1',fraction:0}})},
   './use-reader-navigation':{useReaderNavigation:()=>({busy:false,status:'',go:id=>homeReads.push(id)})},
 });
-const resumeHomeNodes=nodes(resumeShortcut.render('ReadingShortcut',{item:story,chapter:'1'}));
+const resumeHomeNodes=nodes(resumeShortcut.render('ReadingShortcut',{item:story,chapter:'1',history:{chapter:'1',fraction:0}}));
 const resumeHomeButton=resumeHomeNodes.find(node=>node.props?.accessibilityLabel==='Resume chapter 1 · Example');
 assert.ok(resumeHomeButton,'a previously opened first panel is resumable even at zero percent');
 const homeChapterButton=resumeHomeNodes.find(node=>node.props?.accessibilityLabel==='Chapter list for Example');
@@ -1092,15 +1201,16 @@ assert.ok(!bootNodes.some(node=>node.props?.children==='Download & read'),'a sav
 homeCatalogReady=true;
 console.log('Home Resume label and separate right-aligned chapter-list navigation passed');
 let alertPermission=async()=>true, permissionAllowed=false, notificationPermissionCalls=0, schedulerCalls=0, optionWriteFails=false;
+let controlPreferenceReads=0, controlStoryReads=0;
 let alertPrefs={source:'asura',releaseNotifications:false,mobileData:'ask'};
 const alertFlags={example:{bookmarked:true,autoDownload:true,notifyReleases:false},other:{bookmarked:true,notifyReleases:false}};
 const permissionAlerts=[];
 const alertState=component('../src/lib/app-state.tsx',{
   'expo-router':{usePathname:()=>'/series/example'},'react-native':{AppState:{currentState:'active',addEventListener:()=>({remove(){}})},Alert:{alert:(...args)=>permissionAlerts.push(args)}},
   '@react-native-community/netinfo':{},'./parser':parser,'./release-policy':releasePolicy,
-  './storage':{catalogMetadata:()=>[story],loadPreferences:()=>alertPrefs,savePreferences:value=>{alertPrefs=value;},savedStories:()=>alertFlags,readChapters:()=>({}),releaseUpdates:()=>({}),loadDownloads:()=>[]},
+  './storage':{catalogMetadata:()=>[story],loadPreferences:()=>{controlPreferenceReads++;return alertPrefs;},savePreferences:value=>{alertPrefs=value;},savedStories:()=>{controlStoryReads++;return alertFlags;},readChapters:()=>({}),releaseUpdates:()=>({}),loadDownloads:()=>[]},
   './scraper':{},'./network':{NetworkPaused:class extends Error{}},'./network-policy':{...networkPolicy,connectionLabel:()=>({label:'Wi-Fi'})},
-  './releases':{releasePermissionGranted:async()=>permissionAllowed,requestReleasePermission:async()=>{notificationPermissionCalls++;return permissionAllowed=await alertPermission();},removeLegacyReleaseSchedule:async()=>{schedulerCalls++;throw Error('Android scheduler unavailable');}},
+  './releases':{releasePermissionGranted:async()=>permissionAllowed,requestReleasePermission:async()=>{notificationPermissionCalls++;return permissionAllowed=await alertPermission();},configureBackgroundReleaseChecks:async()=>{schedulerCalls++;throw Error('Android scheduler unavailable');}},
   './download-queue':{restoredDownloads:()=>[],DownloadQueue:class{jobs=[];}},
   './request-control':requestControl,'./background-downloads':{},
   './library-tools':{updateStoryOptions:(slug,change)=>{
@@ -1122,9 +1232,10 @@ const autoButton=actionButtons.find(node=>node.props?.accessibilityLabel==='Auto
 assert.notEqual(autoButton.props.disabled,true,'pending notification permission does not disable auto-download');
 autoButton.props.onPress();assert.equal(notificationState().saved.example.autoDownload,false);
 autoButton.props.onPress();assert.equal(notificationState().saved.example.autoDownload,true,'rapid taps use current state even before a component rerenders');
+const schedulesAfterAutoDownload = schedulerCalls;
 await firstAlertEnable;
 assert.equal(notificationState().saved.example.notifyReleases,true);
-assert.equal(schedulerCalls,0,'the bell handler never waits for Android background scheduling');
+assert.equal(schedulerCalls,schedulesAfterAutoDownload,'the bell handler never touches Android background scheduling');
 
 await notificationState().setStoryNotifications('example',false);
 const beforeFastEnable=notificationPermissionCalls;
@@ -1132,8 +1243,10 @@ const fastEnable=notificationState().setStoryNotifications('example',true);
 assert.equal(notificationState().saved.example.notifyReleases,true,'already-authorized notifications change in the same handler without awaiting native work');
 await fastEnable;assert.equal(notificationPermissionCalls,beforeFastEnable,'already-authorized per-story toggles do not recheck permission');
 const bellButton=releaseButtonNodes().find(node=>node.props?.accessibilityLabel==='New chapter notifications');
+const readsBeforeBell=[controlPreferenceReads,controlStoryReads];
 await bellButton.props.onPress();assert.equal(notificationState().saved.example.notifyReleases,false);
 await bellButton.props.onPress();assert.equal(notificationState().saved.example.notifyReleases,true,'a reused bell handler follows the latest state');
+assert.deepEqual([controlPreferenceReads,controlStoryReads],readsBeforeBell,'an authorized bell tap uses the current in-memory settings');
 notificationState();const autoKey=alertState.effects.find(effect=>effect.deps?.length===3&&typeof effect.deps[1]==='string').deps[1];
 notificationState().toggleStory('example','liked');notificationState().setStoryOptions('example',{list:'reading'});notificationState();
 assert.equal(alertState.effects.find(effect=>effect.deps?.length===3&&typeof effect.deps[1]==='string').deps[1],autoKey,'likes and reading lists do not trigger automatic-download library scans');
@@ -1204,7 +1317,7 @@ console.log('Verification focus ownership, late-result rejection and terminal lo
 
 readerShelf.downloads=[{series:{...story,slug:'example'},status:'downloading',chapters:['41'],selection:'41',progress:0}];
 const fetchesBeforeQueuedRead=readerFetches.length;
-const queuedRead=readerNavigation.render('useReaderNavigation','example','Example',undefined,undefined,true);
+const queuedRead=readerNavigation.render('useReaderNavigation','example','Example');
 const leaveQueuedRead=readerFocus();
 queuedRead.go('41');
 await new Promise(resolve=>setTimeout(resolve,0));
@@ -1218,11 +1331,11 @@ const contextOpens=[], contextRequests=[];
 const normalFetch=readerShelf.fetchReaderChapter;
 readerShelf.fetchReaderChapter=(_slug,id,_automatic,signal)=>new Promise(resolve=>contextRequests.push({id,signal,resolve}));
 readerSaved.delete('61');
-const oldContext=readerNavigation.render('useReaderNavigation','example','Example','61',undefined,false,(id)=>contextOpens.push(id),undefined,'1');
+const oldContext=readerNavigation.render('useReaderNavigation','example','Example',{next:'61',onOpen:id=>contextOpens.push(id),readingChapter:'1'});
 const leaveContext=readerFocus();readerNavigation.effects.at(-1).callback();
 oldContext.go('61',true);await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(contextRequests.length,1);
-const newContext=readerNavigation.render('useReaderNavigation','example','Example','3',undefined,false,(id)=>contextOpens.push(id),undefined,'2');
+const newContext=readerNavigation.render('useReaderNavigation','example','Example',{next:'3',onOpen:id=>contextOpens.push(id),readingChapter:'2'});
 readerNavigation.effects.at(-1).callback();
 assert.equal(contextRequests[0].signal.aborted,true,'changing active chapter cancels its stale reader-owned request');
 newContext.go('1');await new Promise(resolve=>setTimeout(resolve,0));
@@ -1232,7 +1345,7 @@ assert.deepEqual(contextOpens,['1'],'a source ignoring abort cannot navigate awa
 leaveContext();readerShelf.fetchReaderChapter=normalFetch;
 readerShelf.downloads=[{series:{...story,slug:'example'},status:'downloading',chapters:['71','72'],selection:'71,72',progress:0}];
 const callsBeforeQueuedPrefetch=readerFetches.length, queuedPrepared=[];
-const queueAware=readerNavigation.render('useReaderNavigation','example','Example','71',undefined,false,undefined,'72','1');
+const queueAware=readerNavigation.render('useReaderNavigation','example','Example',{next:'71',afterNext:'72',readingChapter:'1'});
 const leaveQueueAware=readerFocus();readerNavigation.effects.forEach(effect=>effect.callback());
 await queueAware.prefetch(.8,id=>queuedPrepared.push(id));
 assert.equal(readerFetches.length,callsBeforeQueuedPrefetch,'prefetch attaches queued neighbors without a competing reader writer or queue wait');
@@ -1240,17 +1353,17 @@ assert.deepEqual(queuedPrepared,['71','72']);leaveQueueAware();readerShelf.downl
 
 // Pause/cancel must reach an automatic reader writer as well as the bulk queue.
 intactReaderChapters.delete('2');readerNetwork={type:'wifi',isConnected:true,details:{isConnectionExpensive:false}};
-readerApp().downloadQueue.blocked=false;readerApp().downloadQueue.jobs=[];
+readerApp().downloadQueue.allowReaderPrefetch('example');readerApp().downloadQueue.jobs=[];
 const pausedWriter=readerApp().fetchReaderChapter('example','2',true,new AbortController().signal,()=>{});
 const pausedRejection=assert.rejects(pausedWriter,{name:'AbortError'});
 await new Promise(resolve=>setTimeout(resolve,0));
 readerApp().pauseDownload('example');
-assert.equal(directReaderCalls.at(-1)[4].aborted,true,'pause aborts automatic prefetch, not just visible manual reader transfers');
+assert.equal(directReaderCalls.at(-1).signal.aborted,true,'pause aborts automatic prefetch, not just visible manual reader transfers');
 closeReaderWriter();await pausedRejection;
 const callsAfterPause=directReaderCalls.length;
 await assert.rejects(readerApp().fetchReaderChapter('example','2',true,new AbortController().signal,()=>{}),/paused or cancelled/);
 assert.equal(directReaderCalls.length,callsAfterPause,'paused downloads are not restarted through the prefetch fallback');
-readerApp().downloadQueue.blocked=false;
+readerApp().downloadQueue.allowReaderPrefetch('example');
 const cancelledWriter=readerApp().fetchReaderChapter('example','2',true,new AbortController().signal,()=>{});
 const cancelledRejection=assert.rejects(cancelledWriter,{name:'AbortError'});
 await new Promise(resolve=>setTimeout(resolve,0));
@@ -1264,7 +1377,7 @@ assert.equal(readerApp().startDownload(readerStory,'2'),false,'new work cannot r
 closeReaderWriter();await cancelledRejection;await cancelWithDelete;
 assert.equal(readerDeletions.at(-1)[0],'example');assert.equal(readerDeletions.at(-1)[1].length,0);
 assert.equal(readerDeletions.at(-1)[2],true,'cancel-and-delete works even when only a reader transfer existed');
-assert.equal(readerApp().downloadQueue.blocked,true,'cancel suppresses later speculative reader transfers');
+assert.equal(readerApp().downloadQueue.canPrefetchReader('example'),false,'cancel suppresses later speculative reader transfers');
 assert.equal(readerApp().downloadBusy('example'),false);
 console.log('Late chapter navigation, queue-aware prefetch, pause propagation and drained reader cancellation passed');
 
@@ -1299,3 +1412,45 @@ closeBeforeResume();await new Promise(resolve=>setTimeout(resolve,0));
 assert.equal(intentQueue.jobs[0].status,'paused','a delayed resume cannot override a more recent pause');
 intentQueue.jobs=[];nativeControls.backgroundTransfers=null;
 console.log('Latest download intent wins while native writers are closing passed');
+
+const restoredCancel = slug => ({
+  series: {...story,slug}, selection:'1', native:true, status:'cancelling', progress:.5, message:'Cancelling…',
+  cancelDeleteFiles:slug==='delete-after-restart',
+});
+let restoredJobs = [
+  restoredCancel('keep-after-restart'), restoredCancel('delete-after-restart'),
+  {...restoredCancel('paused-after-restart'),status:'paused',pauseRequested:true},
+];
+const replayEvents=[], closeRestoredWriters=new Map();
+const replay = component('../src/lib/use-download-coordinator.ts',{
+  'react-native':{AppState:{currentState:'active'}}, '@react-native-community/netinfo':{}, './parser':parser,
+  './scraper':{downloadChapters:()=>assert.fail('stopped downloads must not start')}, './release-policy':releasePolicy,
+  './storage':{
+    loadDownloads:()=>restoredJobs, loadDownloadStops:()=>[], loadPreferences:()=>({deleteAfterReading:false}), saveDownloadStop(){},
+    patchDownloads:patch=>{restoredJobs=applyDownloadPatch(restoredJobs,patch);return true;},
+    deleteChapters:slug=>replayEvents.push(['delete',slug]),
+  },
+  './releases':{}, './download-queue':{DownloadQueue}, './library-tools':{},
+  './background-downloads':{
+    backgroundTransfers:{syncQueue(){}},
+    recoverableTransferPlans:()=>[],
+    transferStatesFor:ids=>Object.fromEntries(ids.map(id=>[id,{state:'paused',active:false,hasPlan:true,message:'Paused',progress:.5}])),
+    async stopTransfer(slug, discard) {
+      await new Promise(resolve=>{replayEvents.push(['stop',slug]);closeRestoredWriters.set(slug,resolve);});
+      if(discard) replayEvents.push(['discard',slug]);
+    },
+  },
+}).render('useDownloadCoordinator',{
+  pathname:'/library', noticeScope:{current:'/library'}, showFailure:error=>assert.fail(error),
+  refreshCatalog:async()=>{}, setNotice(){},setNetworkNotice(){},reloadPreferences(){},publishSaved(){},
+});
+replay.restoreDownloads();
+replay.restoreDownloads();
+await new Promise(resolve=>setTimeout(resolve,0));
+assert.deepEqual(replayEvents,[['stop','keep-after-restart'],['stop','delete-after-restart']],'a second restoration cannot replay in-flight cancellations');
+assert.equal(restoredJobs.filter(job=>job.status==='cancelling').length,2,'restart keeps durable cancellation until the writers close');
+for (const close of closeRestoredWriters.values()) close();
+await new Promise(resolve=>setTimeout(resolve,0));
+assert.deepEqual(replayEvents.slice(2),[['discard','keep-after-restart'],['discard','delete-after-restart'],['delete','delete-after-restart']]);
+assert.deepEqual(restoredJobs.map(job=>[job.series.slug,job.status]),[['paused-after-restart','paused']]);
+console.log('Coordinator restart replays each saved cancellation once, preserves its deletion choice, and keeps explicit pauses');

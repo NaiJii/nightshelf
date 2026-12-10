@@ -35,7 +35,7 @@ function session() {
     remove() { host.children.splice(host.children.indexOf(this), 1); }
   }
   const root = new Section(); root.dataset.chapter = '3'; host.append(root);
-  const controls = Object.fromEntries(['reader-scrubber','scrub-range','scrub-preview','scrub-crop','scrub-text','scrub-label','scrub-position'].map(id => [id, {
+  const controls = Object.fromEntries(['reader-scrubber','scrub-range','scrub-position'].map(id => [id, {
     hidden: true, style: {}, value: 0, offsetHeight: 68, clientHeight: 152,
     listeners: {}, addEventListener(name, callback) { this.listeners[name] = callback; }, setAttribute() {},
   }]));
@@ -61,7 +61,7 @@ function session() {
   });
   vm.runInContext(readerHtml(['file:///first.webp','file:///last.webp'], 0, null, 19, 'dark', '3').match(/<script>([\s\S]*?)<\/script>/)[1], context);
   events.load(); window.readerActive = true;
-  window.readerSetNeighbors(['2','4'], true);
+  window.readerSetNeighbors(['2','4']);
   return {
     window, host, document, messages, controls, seeks, events, ending, toast,
     y: () => y, scroll(value) { y = value; events.scroll(); },
@@ -91,7 +91,7 @@ assert.equal(resumed.y(),2040+620,'reload restoration uses the current chapter b
 resumed.window.readerRestorePosition('2',0.5);
 assert.equal(resumed.y(),620,'a reloaded continuous session restores its actual active chapter');
 const reloadTarget = session();
-reloadTarget.window.readerSetNeighbors(['4','6'],true);
+reloadTarget.window.readerSetNeighbors(['4','6']);
 reloadTarget.window.readerRestorePosition('5',0.75);
 reloadTarget.window.readerAttachChapter('5','saved');await reloadTarget.flush();
 assert.equal(reloadTarget.root().dataset.chapter,'5','reload can attach the active chapter even though it is not its own neighbor');
@@ -117,7 +117,7 @@ assert.equal(stream.toast.textContent, 'Chapter 4');
 assert.equal(stream.toast.animation.options.duration, 1600, 'a brief transition label fades without blocking scrolling');
 assert.ok(stream.messages.filter(message => Number.isFinite(message.fraction)).at(-1).fraction < 0.1, 'entering the next chapter saves only the small distance actually scrolled into it');
 const seeksDuringMomentum = stream.seeks.length;
-stream.window.readerSetNeighbors(['3','5'], true);
+stream.window.readerSetNeighbors(['3','5']);
 assert.equal(stream.seeks.length, seeksDuringMomentum, 'rolling cleanup does not cancel a continuing fling');
 stream.settle();
 assert.deepEqual(stream.ids(), ['3','4']);
@@ -137,18 +137,18 @@ stream.window.readerChromeVisible = false;
 stream.window.readerOpenChapter('3', true);
 assert.equal(stream.y(), 1240, 'Previous enters the final viewport of the previous chapter');
 assert.equal(stream.messages.filter(message => message.activeChapter).at(-1).activeChapter, '3');
-stream.window.readerSetNeighbors(['2','4'], true); stream.settle();
+stream.window.readerSetNeighbors(['2','4']); stream.settle();
 assert.deepEqual(stream.ids(), ['3','4']);
 stream.window.readerAttachChapter('2','saved'); await stream.flush();
 stream.scroll(1000);
 assert.equal(stream.messages.filter(message => message.activeChapter).at(-1).activeChapter, '2', 'reverse scrolling enters the preceding panels');
-stream.window.readerSetNeighbors(['1','3'], true); stream.settle();
+stream.window.readerSetNeighbors(['1','3']); stream.settle();
 stream.window.readerAttachChapter('1','saved'); await stream.flush();
 assert.equal(stream.host.children.length, 3);
-const visibleBeforeDisable = stream.root().getBoundingClientRect().top;
-stream.window.readerSetNeighbors([], false); stream.settle();
-assert.deepEqual(stream.ids(), ['2']);
-assert.equal(stream.root().getBoundingClientRect().top, visibleBeforeDisable, 'disabling continuous reading preserves the active viewport');
+const visibleBeforeTrim = stream.root().getBoundingClientRect().top;
+stream.window.readerSetNeighbors(['3']); stream.settle();
+assert.deepEqual(stream.ids(), ['2','3']);
+assert.equal(stream.root().getBoundingClientRect().top, visibleBeforeTrim, 'trimming preceding content preserves the active viewport');
 
 const late = session();
 let detached;
@@ -157,9 +157,9 @@ late.document.createElement = () => (detached = create());
 late.window.readerAttachChapter('4','slow');
 late.window.readerAttachChapter('4','saved'); await late.flush();
 assert.deepEqual(late.ids(), ['3']);
-late.window.readerSetNeighbors([], false);
+late.window.readerSetNeighbors(['2','5']);
 detached.panels[0].complete = true; detached.panels[0].listeners.load(); await late.flush();
-assert.deepEqual(late.ids(), ['3'], 'late image loading cannot restore disabled neighboring content');
+assert.deepEqual(late.ids(), ['3'], 'late image loading cannot restore a chapter outside the current neighbors');
 
 const zoomed = session();
 zoomed.window.readerAttachChapter('4','saved'); await zoomed.flush();
@@ -247,11 +247,11 @@ panelResume.window.readerRestorePanel('3',{index:1,offset:0.2});
 assert.equal(panelResume.y(),1200,'panel anchors restore within the actual panel rather than using an outdated chapter-height fraction');
 const revisiting=session();
 revisiting.window.readerAttachChapter('4','saved');await revisiting.flush();
-revisiting.window.readerOpenChapter('4',false);revisiting.window.readerSetNeighbors(['3','5'],true);revisiting.settle();
+revisiting.window.readerOpenChapter('4',false);revisiting.window.readerSetNeighbors(['3','5']);revisiting.settle();
 revisiting.window.readerAttachChapter('5','saved');await revisiting.flush();
-revisiting.window.readerOpenChapter('5',false);revisiting.window.readerSetNeighbors(['4','6'],true);revisiting.settle();
+revisiting.window.readerOpenChapter('5',false);revisiting.window.readerSetNeighbors(['4','6']);revisiting.settle();
 assert.ok(!revisiting.ids().includes('3'),'the old chapter has been trimmed from the bounded document');
-revisiting.window.readerOpenChapter('4',false);revisiting.window.readerSetNeighbors(['3','5'],true);revisiting.settle();
+revisiting.window.readerOpenChapter('4',false);revisiting.window.readerSetNeighbors(['3','5']);revisiting.settle();
 revisiting.window.readerAttachChapter('3','saved');await revisiting.flush();
 assert.deepEqual(revisiting.ids(),['3','4','5'],'a trimmed chapter can be mounted again during reverse navigation');
 const staleAnchor=session(), oldAnchorImage=staleAnchor.root().panels[1];

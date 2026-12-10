@@ -1,12 +1,16 @@
 import * as Notifications from "expo-notifications";
 import * as BackgroundTask from "expo-background-task";
 import * as TaskManager from "expo-task-manager";
+import NetInfo from "@react-native-community/netinfo";
+import { AppState } from "react-native";
 import { chapterListCached, type Series } from "./parser";
-import { refreshSeries } from "./scraper";
-import { loadPreferences, catalogMetadata, releaseSnapshots, savedStories, mergeCatalog, saveReleaseSnapshot, addReleaseUpdates, readChapters } from "./storage";
-import { newReleases, unreadReleases } from "./release-policy";
-import { updateStoryOptions } from "./library-tools";
+import { downloadChapters, refreshSeries } from "./scraper";
+import { loadPreferences, catalogMetadata, releaseSnapshots, savedStories, mergeCatalog, saveReleaseSnapshot, addReleaseUpdates, readChapters, releaseUpdates, loadDownloads, loadDownloadStops, localChapters, loadReleaseScanCursor, saveReleaseScanCursor } from "./storage";
+import { automaticReleaseIds, newReleases, unreadReleases } from "./release-policy";
+import { freeBytes, libraryBytesAsync, updateStoryOptions } from "./library-tools";
 import { NetworkPaused } from "./network";
+import { isUnmeteredWifi } from "./network-policy";
+import { backgroundTransfers, transferStates } from "./background-downloads";
 import { throwIfAborted } from "./request-control";
 
 const TASK = "nightshelf-bookmarked-releases";
@@ -64,14 +68,81 @@ async function publishReleases(items: Series[]): Promise<void> {
   if (failures.length) throw failures[0];
 }
 
-export async function removeLegacyReleaseSchedule(): Promise<void> {
-  if (await TaskManager.isTaskRegisteredAsync(TASK)) await BackgroundTask.unregisterTaskAsync(TASK);
+const MINIMUM_INTERVAL = 120;
+function backgroundChecksEnabled(): boolean {
+  return Boolean(backgroundTransfers && loadPreferences().autoSync && Object.values(savedStories()).some(story => story.autoDownload));
 }
 
-// An existing installation may wake once before the app is opened after updating.
+let configuration = Promise.resolve();
+export function configureBackgroundReleaseChecks(): Promise<void> {
+  configuration = configuration.catch(() => {}).then(async () => {
+    const enabled = backgroundChecksEnabled();
+    const registered = await TaskManager.isTaskRegisteredAsync(TASK);
+    const options = registered ? await TaskManager.getTaskOptionsAsync<{ minimumInterval?: number }>(TASK) : undefined;
+    if (registered && (!enabled || options?.minimumInterval !== MINIMUM_INTERVAL)) await BackgroundTask.unregisterTaskAsync(TASK);
+    if (enabled && options?.minimumInterval !== MINIMUM_INTERVAL) await BackgroundTask.registerTaskAsync(TASK, { minimumInterval: MINIMUM_INTERVAL });
+  });
+  return configuration;
+}
+
 TaskManager.defineTask(TASK, async () => {
-  await removeLegacyReleaseSchedule().catch(() => {});
-  return BackgroundTask.BackgroundTaskResult.Success;
+  const { Success, Failed } = BackgroundTask.BackgroundTaskResult;
+  if (!backgroundChecksEnabled() || AppState.currentState === "active") return Success;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const app = AppState.addEventListener("change", state => { if (state === "active") controller.abort(); });
+  const deadline = setTimeout(() => controller.abort(), 4 * 60_000);
+  const guard = async () => {
+    throwIfAborted(signal);
+    if (AppState.currentState === "active" || !loadPreferences().autoSync || !isUnmeteredWifi(await NetInfo.fetch())) throw new NetworkPaused("Background release check paused.");
+    throwIfAborted(signal);
+  };
+  try {
+    const stories = savedStories();
+    const tracked = catalogMetadata().filter(item => stories[item.slug]?.autoDownload);
+    const cursor = loadReleaseScanCursor();
+    const start = tracked.findIndex(item => item.slug === cursor) + 1;
+    let bytes: number | undefined;
+    for (const item of [...tracked.slice(start), ...tracked.slice(0, start)]) {
+      await guard();
+      const { slug } = item;
+      if (!savedStories()[slug]?.autoDownload) continue;
+      // Record the attempt before provider work so a killed task can move on.
+      try { saveReleaseScanCursor(slug); } catch { /* Continue the scan if the cursor cannot be saved. */ }
+      try {
+        const fresh = await refreshSeries(item, guard, signal);
+        await guard();
+        if (!savedStories()[slug]?.autoDownload) continue;
+        mergeCatalog([fresh]);
+        await notifyReleases([fresh]).catch(() => {});
+        const ids = automaticReleaseIds(savedStories()[slug], { ...fresh, localChapters: localChapters(slug) }, releaseUpdates()[slug], readChapters()[slug]).slice(0, 20);
+        if (!ids.length) continue;
+        const canQueue = () => {
+          const transfer = transferStates(slug)[slug];
+          return savedStories()[slug]?.autoDownload && !loadDownloadStops().includes(slug)
+            && !loadDownloads().some(job => job.series.slug === slug)
+            && !transfer?.active && !transfer?.hasPlan;
+        };
+        if (!canQueue() || freeBytes() < 64 * 1024 ** 2) continue;
+        bytes ??= await libraryBytesAsync(signal, true);
+        if (bytes >= loadPreferences().autoDownloadLimitMB * 1024 ** 2) continue;
+        const downloadGuard = async () => {
+          await guard();
+          if (!canQueue()) throw new Error("Auto-download is off or this story already has a download.");
+        };
+        await downloadChapters(fresh, ids.join(","), () => {}, downloadGuard, {
+          signal, planned: ids, automaticRelease: true, transfer: "native-handoff", useFreshChapterList: true,
+        });
+      } catch (error) {
+        // A provider that is down or needs verification should not block other titles.
+        throwIfAborted(signal);
+        if (error instanceof NetworkPaused) throw error;
+      }
+    }
+    return Success;
+  } catch (error) {
+    return signal.aborted || error instanceof NetworkPaused ? Success : Failed;
+  } finally { clearTimeout(deadline); app.remove(); }
 });
 
 export async function refreshTrackedReleases(

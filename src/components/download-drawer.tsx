@@ -8,7 +8,6 @@ import { Pressable } from "./pressable";
 import { color, Icon, ui } from "./ui";
 
 import { DownloadDrawerContext } from "./download-drawer-context";
-export { useDownloadDrawer } from "./download-drawer-context";
 export function DownloadDrawerProvider({ children }: { children: ReactNode }) {
   const [openedPath, setOpenedPath] = useState<string | null>(null);
   const pathname = usePathname();

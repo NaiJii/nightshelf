@@ -77,6 +77,35 @@ try {
   durable.write('[]');assert.deepEqual(readJson(durable,{}),{version:2},'wrong-shaped primary data uses the valid backup');
   console.log('Interrupted metadata writes, failed installation and last-good recovery passed');
 
+  const transferJob = slug => ({ series: { slug, title: slug }, selection: '1', status: 'queued', progress: 0 });
+  const foregroundJob = transferJob('foreground-job'), headlessJob = transferJob('headless-job');
+  assert.equal(storage.patchDownloads({ add: foregroundJob }), true);
+  const [checkpoint] = storage.loadDownloads();
+  assert.equal(storage.patchDownloads({ add: headlessJob }), true);
+  assert.equal(storage.patchDownloads({ add: { ...headlessJob, selection: '2' } }), false);
+  storage.patchDownloads({ upsert: [{ ...checkpoint, progress: .5 }], order: [foregroundJob.series.slug] });
+  assert.deepEqual(storage.loadDownloads().map(job => [job.series.slug, job.progress]), [['foreground-job', .5], ['headless-job', 0]]);
+  storage.patchDownloads({ remove: [foregroundJob.series.slug] });
+  storage.patchDownloads({ upsert: [checkpoint] });
+  assert.deepEqual(storage.loadDownloads(), [headlessJob], 'a late checkpoint cannot recreate a cancelled row');
+  storage.patchDownloads({ remove: [headlessJob.series.slug] });
+  console.log('Download ledger preserves headless membership, rejects a competing add and ignores stale progress after removal');
+
+  const orphanJob = transferJob('orphan-story'), recoveredPatches = [];
+  storage.saveDownloadStop(orphanJob.series.slug, true);
+  storage.recoverDownloadPlans([{ id: orphanJob.series.slug, chapters: ['1'], automatic: true, job: orphanJob }], payload => {
+    const patch = JSON.parse(payload);
+    recoveredPatches.push(patch);
+    return storage.patchDownloads(patch);
+  });
+  assert.equal(recoveredPatches.length,1,'an orphan can be recovered from its plan without a catalog row');
+  assert.equal(recoveredPatches[0].recoverPlan,true);
+  const [recovered] = storage.loadDownloads();
+  assert.equal(recovered.series.slug,orphanJob.series.slug);
+  assert.equal(recovered.status,'paused','recovery honors a durable stop');
+  storage.patchDownloads({ remove: [orphanJob.series.slug] });
+  storage.saveDownloadStop(orphanJob.series.slug, false);
+
   for (const chapter of ["1", "2"]) {
     const folder = storage.chapterDirectory("example", chapter);
     folder.create();
@@ -159,6 +188,12 @@ try {
   const catalogPending=storage.loadCatalogAsync();
   assert.equal(reads.directories,scansBeforeAsync,'catalog hydration yields before accessing chapter folders');
   assert.deepEqual(await catalogPending,storage.loadCatalog(),'batched hydration retains the same saved chapter information');
+  storage.mergeCatalog([{...cached,slug:'other'}]);
+  storage.chapterDirectory('other','1').create();
+  const beforeScoped = reads.directories;
+  assert.deepEqual(await storage.loadCatalogAsync(undefined,new Set(['example'])),[hydrated]);
+  assert.equal(reads.directories-beforeScoped,1,'scoped hydration skips unrelated downloaded folders');
+  storage.saveCatalog([cached]);
   const stoppedScan=new AbortController();const scanToCancel=storage.loadCatalogAsync(stoppedScan.signal);stoppedScan.abort();
   await assert.rejects(scanToCancel,{name:'AbortError'},'large scans can be stopped between batches');
   assert.equal(storage.loadCatalog()[0].summary, cached.summary, "series details are available after reopening from storage");
@@ -193,9 +228,9 @@ try {
   new File(storage.ROOT,'read.json').write(JSON.stringify({...retentionRead,'retention-test':{'1':oldRead,'2':new Date(retentionNow-23*3600_000).toISOString(),'3':'invalid','4':new Date(retentionNow+3600_000).toISOString()},'retention-protected':{'1':oldRead}}));
   storage.savePosition('retention-test','1',1);
   storage.savePreferences({...retentionPrefs,deleteAfterReading:false});
-  assert.equal(await tools.cleanupReadDownloads(()=>false),0,'cleanup remains opt-in');
+  assert.deepEqual(await tools.cleanupReadDownloads(()=>false),[],'cleanup remains opt-in');
   storage.savePreferences({...retentionPrefs,deleteAfterReading:true});
-  assert.equal(await tools.cleanupReadDownloads(slug=>slug==='retention-protected'),1,'only expired read chapters outside protected readers/downloads are removed');
+  assert.deepEqual(await tools.cleanupReadDownloads(slug=>slug==='retention-protected'),['retention-test'],'only expired read chapters outside protected readers/downloads are removed');
   assert.deepEqual(storage.localChapters('retention-test'),['2','3','4','5'],'fresh, invalid-date, future-date and unread chapters remain saved');
   assert.ok(storage.chapterDirectory('retention-protected','1').exists);
   assert.equal(storage.readChapters()['retention-test']['1'],oldRead,'24-hour cleanup retains read history');
@@ -208,10 +243,11 @@ try {
   new File(storage.ROOT,'read.json').write(JSON.stringify(retentionRead));new File(storage.ROOT,'history.json').write(JSON.stringify(retentionHistory));storage.savePreferences(retentionPrefs);
   console.log('24-hour read retention, protected downloads/readers, unread cancellation and history preservation passed');
 
+  const beforePartial=await tools.libraryBytesAsync();
   const partialSize=storage.chapterDirectory('size-test','1');partialSize.create();
-  new File(partialSize,'001.webp.part').write('stale partial');
-  assert.equal(await tools.libraryBytesAsync(undefined,true),tools.libraryBytes(true));
-  assert.ok(tools.libraryBytes(true)<tools.libraryBytes(),'retry budget ignores replaceable partials while storage reporting counts their actual disk use');
+  const partialFile=new File(partialSize,'001.webp.part');partialFile.write('stale partial');
+  assert.equal(await tools.libraryBytesAsync(undefined,true),beforePartial,'retry budget ignores replaceable partials');
+  assert.equal(await tools.libraryBytesAsync(),beforePartial+partialFile.size,'storage reporting counts actual partial disk use');
   partialSize.delete();
   const beforeBulk=storage.savedStories(), writes=[];
   try {
@@ -225,17 +261,19 @@ try {
   } finally { File.prototype.write=originalWrite; writeJson(new File(storage.ROOT,'saved.json'),beforeBulk); }
   console.log('Large bulk library changes and replaceable-partial storage budgets passed');
 
-  assert.equal(await tools.libraryBytesAsync(),tools.libraryBytes(),'batched size accounting matches exact recursive totals');
-  assert.deepEqual(await tools.storageSummaryAsync(),tools.storageSummary());
+  assert.equal(await tools.libraryBytesAsync(),beforePartial);
+  assert.deepEqual((await tools.storageSummaryAsync()).stories.map(({item})=>item.slug).sort(),storage.loadCatalog().filter(item=>item.hasLocalFiles).map(item=>item.slug).sort());
   const backup = await import('../src/lib/backup.ts');
   const backupStory={...storage.SEED[0],slug:'backup-story',title:'Backup story',alternativeTitles:['Other name','Another title'],localChapters:['1'],genres:['Action']};
   storage.saveCatalog([backupStory]);tools.updateStoryOptions('backup-story',{bookmarked:true,liked:true,list:'planned',autoDownload:true});
-  storage.savePosition('backup-story','2',0.25);
-  storage.savePosition('backup-story','1',0.4);storage.setChaptersRead('backup-story',['1'],true);
+  storage.savePosition('backup-story','2',0.25,{index:2,offset:.3});
+  storage.savePosition('backup-story','1',0.4,{index:4,offset:.2});storage.setChaptersRead('backup-story',['1'],true);
   storage.savePreferences({...storage.loadPreferences(),genreFilters:{asura:['Action'],vortex:['Fantasy']}});
   const exported=backup.createBackup(), decoded=backup.validateBackup(exported);
   assert.equal(decoded.saved['backup-story'].list,'planned');
   assert.equal(decoded.history['backup-story'].chapters['2'].fraction,0.25,'backups include older chapter positions');
+  assert.deepEqual(decoded.history['backup-story'].panel,{index:4,offset:.2});
+  assert.deepEqual(decoded.history['backup-story'].chapters['2'].panel,{index:2,offset:.3});
   assert.equal(decoded.saved['backup-story'].autoDownload,undefined,'portable backups cannot silently enable new automatic transfers');
   assert.equal(decoded.catalog[0].localChapters,undefined,'phone-specific chapter paths are not portable');
   assert.deepEqual(decoded.catalog[0].genres,['Action']);
@@ -245,11 +283,12 @@ try {
   backup.restoreBackup(JSON.stringify(roundTrip));
   assert.equal(storage.readingHistory()['backup-story'].fraction,0.4,'newer local position survives import');
   const olderBackup=JSON.parse(exported);
-  olderBackup.history['backup-story'].chapters['3']={fraction:0.7,readAt:'2021-01-01T00:00:00Z'};
+  olderBackup.history['backup-story'].chapters['3']={fraction:0.7,readAt:'2021-01-01T00:00:00Z',panel:{index:7,offset:2}};
   olderBackup.history['backup-story'].chapters['2']={fraction:0.1,readAt:'2021-01-01T00:00:00Z'};
   backup.restoreBackup(JSON.stringify(olderBackup));
   assert.equal(chapterProgress(storage.readingHistory()['backup-story'],'2'),0.25,'newer per-chapter progress wins during restore');
   assert.equal(chapterProgress(storage.readingHistory()['backup-story'],'3'),0.7,'restoring merges other chapter positions without replacing the last chapter');
+  assert.deepEqual(storage.readingHistory()['backup-story'].chapters['3'].panel,{index:7,offset:1},'restored chapter anchors are validated and retained');
   delete olderBackup.history['backup-story'].chapters;
   assert.ok(backup.validateBackup(JSON.stringify(olderBackup)).history['backup-story'],'old backups remain supported');
 
@@ -275,12 +314,12 @@ try {
   const repair=storage.chapterDirectory('backup-story','1');repair.create();
   const panel=new File(repair,'001.webp');panel.write('original image data');
   const marker=new File(repair,'.complete');marker.write(JSON.stringify({quality:2,urls:['https://cdn/001.webp'],hashes:[panel.md5]}));
-  assert.equal(tools.verifyChapterFiles('backup-story','1').damaged,0);
+  const scan=()=>tools.verifyChapterFilesAsync('backup-story','1',new AbortController().signal);
+  assert.deepEqual(await scan(),{damaged:0,checked:1,legacy:false});
   panel.write('corrupted image data');
-  assert.equal(tools.verifyChapterFiles('backup-story','1').damaged,1,'checksum catches changed bytes even when file exists');
-  assert.deepEqual(await tools.verifyChapterFilesAsync('backup-story','1',new AbortController().signal),tools.verifyChapterFiles('backup-story','1'),'the responsive Storage scan uses the same integrity rules');
+  assert.deepEqual(await scan(),{damaged:1,checked:1,legacy:false},'checksum catches changed bytes even when file exists');
   assert.equal(panel.exists,true,'checking never deletes the user’s saved files');
-  panel.delete();assert.equal(tools.verifyChapterFiles('backup-story','1').damaged,1,'missing panels are detected');
+  panel.delete();assert.equal((await scan()).damaged,1,'missing panels are detected');
   tools.recordSourceHealth('vortex','parser','Catalog format changed');
   assert.equal(tools.sourceHealth().vortex.state,'parser');
   tools.recordSourceHealth('vortex','ok','Working');assert.ok(tools.sourceHealth().vortex.lastSuccess);
@@ -398,7 +437,7 @@ export async function fetch(url,options={}){
     : '';
   return {ok:true,text:async()=>typeof data==='string'?data:JSON.stringify(data)};
 }`;
-  const nativeStub=`export let backgroundTransfers=null;export const plans=[];let beforeEnqueue=()=>{};export function setBeforeEnqueue(callback){beforeEnqueue=callback;}export function enable(){backgroundTransfers={enqueue:async text=>{beforeEnqueue();plans.push(JSON.parse(text));}};}export async function waitForTransfer(){}`;
+  const nativeStub=`export let backgroundTransfers=null;export const plans=[];let beforeEnqueue=()=>{};export function setBeforeEnqueue(callback){beforeEnqueue=callback;}export function enable(){backgroundTransfers={enqueue:async text=>{beforeEnqueue();plans.push(JSON.parse(text));}};}`;
   const scraperHook = registerHooks({resolve(specifier,context,next){
     if(specifier==='./source-session' && context.parentURL?.endsWith('/scraper.ts'))return {url:`data:text/javascript,export const SOURCE_AGENT='test';export const verificationUserAgent=async()=>'native-test-agent';export const isVerificationHost=url=>new URL(url).hostname==='www.mangakakalot.gg';export const verificationCookies=async()=>'';export const requireSourceVerification=()=>new Error('Verify source');`,shortCircuit:true};
     if(specifier==='nightshelf-native-test'||(specifier==='./background-downloads' && context.parentURL?.endsWith('/scraper.ts')))return {url:`data:text/javascript,${encodeURIComponent(nativeStub)}`,shortCircuit:true};
@@ -410,7 +449,7 @@ export async function fetch(url,options={}){
   try {
     storage.toggleSaved('example','bookmarked');
     storage.saveCatalog([{...cached,title:'Example',url:'https://asurascans.com/comics/example',summary:'',detailsCached:false,syncedAt:new Date().toISOString()}]);
-    const {syncCatalog,downloadChapters,repairSavedPanel,browseCatalog,enrichCatalogIds,FIRST_PAGE,refreshSeries,verifySourceSession} = await import('../src/lib/scraper.ts');
+    const {downloadChapters,repairSavedPanel,browseCatalog,enrichCatalogIds,FIRST_PAGE,refreshSeries,verifySourceSession} = await import('../src/lib/scraper.ts');
     const http = await import('expo/fetch'); const {requests} = http;
     http.setAsuraChallenge(true);
     const apiStory='https://api.asurascans.com/api/series/example';
@@ -439,6 +478,16 @@ export async function fetch(url,options={}){
     await assert.rejects(()=>downloadChapters({...cached,slug:'repair',url:'https://asurascans.com/comics/repair'},'1',()=>{},async()=>{}),error=>error.code==='unavailable' && /API \(api.asurascans.com\)/.test(error.message));
     http.setRequestFailure({url:'https://cdn/a.webp',status:403,body:'Forbidden'});
     await assert.rejects(()=>downloadChapters({...cached,slug:'repair',url:'https://asurascans.com/comics/repair'},'1',()=>{},async()=>{}),/Request failed \(403\).*image \(cdn\)/);
+    for (const body of ['<html>Image unavailable</html>', new Uint8Array(), new Uint8Array([0xff,0xd8,0xff])]) {
+      http.setRequestFailure({url:'https://cdn/a.webp',status:200,body,headers:{'content-type':'image/webp'}});
+      let readable = false;
+      await assert.rejects(()=>downloadChapters({...cached,slug:'repair',url:'https://asurascans.com/comics/repair'},'1',()=>{},async()=>{},{
+        transfer:'inline', onReadable:()=>{readable=true;},
+      }),/Incomplete or damaged image/);
+      assert.equal(readable,false,'an invalid first panel never opens in the reader');
+      assert.equal(storage.chapterIntact('repair','1'),false);
+      assert.equal(storage.chapterReadState('repair','1').files.length,0);
+    }
     http.setRequestFailure(undefined);
     await assert.rejects(()=>verifySourceSession('https://asurascans.com/comics/example',async()=>{}),/Unsupported source verification/);
 
@@ -457,42 +506,36 @@ export async function fetch(url,options={}){
     const partialOverview=await refreshSeries(partialStory,async()=>{},undefined,false);
     assert.equal(partialOverview.chapterCount,201,'overview totals use the published count rather than the two visible chapter links');
     assert.equal(partialOverview.chapterIds,undefined,'overview metadata does not certify a partial chapter list');
-    const preferencesBeforeAbort=storage.loadPreferences();
+    const options={mode:'comics',sort:'updated',period:'week',query:''};
     for (const source of ['asura','webtoon','vortex','mangakakalot']) {
-      storage.savePreferences({...preferencesBeforeAbort,source});
-      const controller=new AbortController(), warnings=[], start=requests.length;
-      const pending=syncCatalog(()=>{},()=>new Promise(()=>{}),true,message=>warnings.push(message),controller.signal);
+      const controller=new AbortController(), start=requests.length;
+      const pending=browseCatalog({...options,source,refresh:true},FIRST_PAGE,()=>new Promise(()=>{}),controller.signal);
       controller.abort(); let deadline;
-      try { await assert.rejects(Promise.race([pending,new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error(source+' sync did not cancel promptly')),150);})]),{name:'AbortError'}); }
+      try { await assert.rejects(Promise.race([pending,new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error(source+' browse did not cancel promptly')),150);})]),{name:'AbortError'}); }
       finally { clearTimeout(deadline); }
-      assert.equal(requests.length,start,'cancelled '+source+' sync cannot continue issuing requests');
-      assert.deepEqual(warnings,[],'switching providers is not a source error');
+      assert.equal(requests.length,start,'cancelled '+source+' browse cannot continue issuing requests');
     }
-    storage.savePreferences(preferencesBeforeAbort);
-    let synced = await syncCatalog(()=>{},async()=>{});
-    assert.equal(synced.find(item=>item.slug==='example').summary,fullSummary,'ranked stories fetch and persist full summaries without opening them');
-    assert.equal(synced.find(item=>item.slug==='novel--example').summary,'The full novel summary.');
-    const detailsBefore = requests.filter(url=>url.includes('/comics/example')).length;
-    synced = await syncCatalog(()=>{},async()=>{});
-    assert.equal(synced.find(item=>item.slug==='example').summary,fullSummary,'rank previews never overwrite full cached summaries');
-    assert.equal(requests.filter(url=>url.includes('/comics/example')).length,detailsBefore,'fresh full details use their six-hour cache');
-    await assert.rejects(()=>downloadChapters(synced.find(item=>item.slug==='example'),'99',()=>{},async()=>{}), /No chapters match/);
+    const refreshed=await refreshSeries({...cached,url:'https://asurascans.com/comics/example'},async()=>{});
+    const novels=await browseCatalog({...options,mode:'novels'},FIRST_PAGE,async()=>{});
+    assert.ok(novels.ids.includes('novel--example'));
+    assert.equal(storage.catalogMetadata().find(item=>item.slug==='novel--example').summary,'The full novel summary.');
+    await assert.rejects(()=>downloadChapters(refreshed,'99',()=>{},async()=>{}), /No chapters match/);
     assert.equal(storage.loadCatalog().find(item=>item.slug==='example').summary,fullSummary,'download setup saves metadata before chapter work');
     const blockedAbort=new AbortController();
-    const waiting=refreshSeries(synced.find(item=>item.slug==='example'),()=>new Promise(()=>{}),blockedAbort.signal);
+    const waiting=refreshSeries(refreshed,()=>new Promise(()=>{}),blockedAbort.signal);
     blockedAbort.abort(); let timer;
     try { await assert.rejects(()=>Promise.race([waiting,new Promise((resolve,reject)=>{timer=setTimeout(()=>reject(Error('Guard did not stop promptly')),100);})]),{name:'AbortError'}); }
     finally { clearTimeout(timer); }
     console.log('Offline summary caching check passed');
-    let injected=false;
-    await syncCatalog(()=>{},async()=>{
-      if(injected)return; injected=true;
-      storage.mergeCatalog([{...synced.find(item=>item.slug==='example'),summary:'A newer summary.',syncedAt:'2099-01-01T00:00:00Z'}, {...cached,slug:'concurrent-entry',title:'Concurrent entry'}]);
-    });
-    assert.ok(storage.loadCatalog().some(item=>item.slug==='concurrent-entry'),'a sync cannot drop entries written while it awaits requests');
-    assert.equal(storage.loadCatalog().find(item=>item.slug==='example').summary,'A newer summary.','a stale sync cannot overwrite fresher details');
-    const options={mode:'comics',sort:'updated',period:'week',query:''};
     const first=await browseCatalog(options,FIRST_PAGE,async()=>{});
+    let injected=false;
+    await browseCatalog({...options,refresh:true},FIRST_PAGE,async()=>{
+      if(injected)return; injected=true;
+      const story=storage.catalogMetadata().find(item=>item.slug===first.ids[0]);
+      storage.mergeCatalog([{...story,summary:'A newer summary.',syncedAt:'2099-01-01T00:00:00Z'}, {...cached,slug:'concurrent-entry',title:'Concurrent entry'}]);
+    },undefined,undefined,false);
+    assert.ok(storage.catalogMetadata().some(item=>item.slug==='concurrent-entry'),'discovery preserves entries written while it awaits results');
+    assert.equal(storage.catalogMetadata().find(item=>item.slug===first.ids[0]).summary,'A newer summary.','discovery previews preserve fresher details');
     const catalogBeforeBadCursor=JSON.stringify(storage.catalogMetadata());
     await assert.rejects(()=>browseCatalog({...options,source:'webtoon'},first.cursor,async()=>{}),/different provider/);
     await assert.rejects(()=>browseCatalog(options,{source:'asura',state:{comic:-1}},async()=>{}),/Invalid provider cursor/);
@@ -509,7 +552,7 @@ export async function fetch(url,options={}){
     await downloadChapters(novel,'1',()=>{},async()=>{});
     assert.equal(storage.chapterIntact(novel.slug,'1'),true,'re-downloading repairs malformed novel JSON');
     const abort=new AbortController();
-    const downloading=downloadChapters(storage.loadCatalog().find(item=>item.slug==='example'),'1',()=>{},async()=>{},abort.signal);
+    const downloading=downloadChapters(storage.loadCatalog().find(item=>item.slug==='example'),'1',()=>{},async()=>{},{signal:abort.signal});
     for(let attempt=0;attempt<30 && !http.imagePending;attempt++)await new Promise(resolve=>setImmediate(resolve));
     assert.ok(http.imagePending,'the image body is in flight');abort.abort();await assert.rejects(()=>downloading);
     assert.ok(!new File(storage.chapterDirectory('example','1'),'.complete').exists,'cancellation cannot publish an incomplete chapter');
@@ -552,16 +595,11 @@ export async function fetch(url,options={}){
     storage.mergeCatalog([updated]);
     await downloadChapters(updated,'1',()=>{},async()=>{});
     assert.equal(storage.chapterIntact(updated.slug,'1'),true,'WEBTOON original panels finish through the shared download pipeline');
-    assert.equal(storage.chapterFiles(updated.slug,'1').length,1);
+    assert.equal(storage.chapterReadState(updated.slug,'1').files.length,1);
     const frenchPage=await browseCatalog({...options,source:'webtoon',language:'fr'},FIRST_PAGE,async()=>{});
     assert.deepEqual(frenchPage.ids,['webtoon-fr-42'],'translations never overwrite another language');
     assert.ok(requests.slice(webtoonStart).every(url=>!url.includes('asurascans.com')),'WEBTOON browsing and downloads do not call Asura endpoints');
-    storage.savePreferences({...storage.loadPreferences(),source:'webtoon'});
-    const beforeSync=requests.length;
-    await syncCatalog(()=>{},async()=>{});
-    assert.ok(!requests.slice(beforeSync).some(url=>url.includes('/trending/')||url.includes('/novel-series?')),'WEBTOON sync does not fetch unrelated Asura discovery');
-    storage.savePreferences({...storage.loadPreferences(),source:'asura'});
-    console.log('WEBTOON source routing, full and incremental episodes, downloads, translations and sync checks passed');
+    console.log('WEBTOON source routing, full and incremental episodes, downloads and translations passed');
     for(const source of ['vortex','mangakakalot']) {
       const before=requests.length;
       const page=await browseCatalog({...options,source,sort:'smart'},FIRST_PAGE,async()=>{});
@@ -609,11 +647,8 @@ export async function fetch(url,options={}){
       assert.ok(!requests.slice(before).some(url=>url.includes('asurascans.com')||url.includes('webtoons.com')));
       storage.setChaptersRead(item.slug,['1'],true);storage.deleteChapters(item.slug,['1']);
       assert.ok(storage.readChapters()[item.slug]['1'],'new source deletion preserves read history');
-      storage.savePreferences({...storage.loadPreferences(),source});
-      await syncCatalog(()=>{},async()=>{});
     }
-    storage.savePreferences({...storage.loadPreferences(),source:'asura'});
-    console.log('Vortex and MangaKakalot source routing, offline downloads, read history, deletion and sync checks passed');
+    console.log('Vortex and MangaKakalot source routing, offline downloads, read history and deletion passed');
     if(process.env.LIVE_VORTEX==='1') {
       http.setVortexLive(true);
       try {
@@ -634,19 +669,10 @@ export async function fetch(url,options={}){
     }
     http.setVerificationMode('open');await verifySourceSession(verificationUrl,async()=>{});
     console.log('Source verification success, challenge rejection and retry recovery checks passed');
-    const syncPreferences=storage.loadPreferences(), syncCatalogBefore=storage.loadCatalog(), bookmarkBefore=storage.savedStories().example?.bookmarked;
-    storage.savePreferences({...syncPreferences,source:'mangakakalot'});
-    storage.mergeCatalog([{...storage.SEED[0],slug:'example',url:'https://asurascans.com/comics/example'}]);
-    tools.updateStoryOptions('example',{bookmarked:true});
-    http.setVerificationMode('blocked'); const failedSourceStart=requests.length, syncWarnings=[];
-    const partiallySynced=await syncCatalog(()=>{},async()=>{},true,message=>syncWarnings.push(message));
-    assert.ok(partiallySynced.some(item=>item.slug==='example'&&item.detailsCached));
-    assert.ok(requests.slice(failedSourceStart).some(url=>new URL(url).hostname==='api.asurascans.com'),'one refused directory cannot block healthy bookmarks on another source');
-    assert.ok(syncWarnings.some(message=>/Request failed \(403\)/.test(message)),'partial success still reports the failed source');
-    storage.saveCatalog([]);
-    await assert.rejects(()=>syncCatalog(()=>{},async()=>{},true),/Request failed \(403\)/,'when nothing can refresh, preserve the actual refusal');
-    http.setVerificationMode('open');storage.savePreferences(syncPreferences);storage.saveCatalog(syncCatalogBefore);tools.updateStoryOptions('example',{bookmarked:bookmarkBefore});
-    console.log('Cross-source partial sync and actionable verification error regression checks passed');
+    http.setVerificationMode('blocked');
+    await assert.rejects(()=>browseCatalog({...options,source:'mangakakalot',refresh:true},FIRST_PAGE,async()=>{}),/Request failed \(403\)/,'a refused directory reports the actionable provider error');
+    assert.equal((await refreshSeries(refreshed,async()=>{})).summary,fullSummary,'another provider remains available after a refusal');
+    http.setVerificationMode('open');
     const repairStory={...storage.SEED[0],slug:'repair',url:'https://asurascans.com/comics/repair',cover:''};
     await downloadChapters(repairStory,'1',()=>{},async()=>{});
     new File(storage.chapterDirectory('repair','1'),'001.webp').write('damaged');
@@ -654,8 +680,9 @@ export async function fetch(url,options={}){
     await downloadChapters(repairStory,'1',()=>{},async()=>{});
     assert.deepEqual(requests.slice(beforeRepair).filter(url=>['https://cdn/a.webp','https://cdn/b.webp'].includes(url)),['https://cdn/a.webp'],'repair only downloads the damaged panel and keeps valid originals');
     const repairFile=new File(storage.chapterDirectory('repair','1'),'001.webp');repairFile.delete();
-    assert.equal(storage.chapterFiles('repair','1').length,1);
-    assert.equal(storage.chapterFiles('repair','1',true).length,2,'reader keeps a placeholder for each manifest panel');
+    const incomplete=storage.chapterReadState('repair','1');
+    assert.equal(incomplete.complete,false);
+    assert.equal(incomplete.files.length,2,'reader keeps a placeholder for each manifest panel');
     const untouched=new File(storage.chapterDirectory('repair','1'),'002.webp').md5;
     const beforePanelRepair=requests.length;
     await repairSavedPanel(repairStory,'1',0,async()=>{});
@@ -670,7 +697,7 @@ export async function fetch(url,options={}){
     const preparation=[];
     let handoffCommitted=false;
     native.setBeforeEnqueue(()=>assert.equal(handoffCommitted,true,'native enqueue cannot run before the durable queue checkpoint'));
-    await downloadChapters(repairStory,'1',(message)=>preparation.push(message),async()=>{},undefined,undefined,undefined,undefined,false,false,true,()=>{handoffCommitted=true;});
+    await downloadChapters(repairStory,'1',(message)=>preparation.push(message),async()=>{},{onNativeHandoff:()=>{handoffCommitted=true;}});
     native.setBeforeEnqueue(()=>{});
     assert.ok(preparation.includes('Preparing chapters \u00b7 0/1 prepared'));
     assert.ok(preparation.includes('Preparing chapters \u00b7 1/1 prepared'));
@@ -679,16 +706,37 @@ export async function fetch(url,options={}){
     assert.ok(native.plans[0].chapters[0].files.every(file=>file.hash),'native repair plans carry existing checksums');
     assert.equal(native.plans[0].allowMetered,false,'a Wi-Fi download does not silently authorize future metered transfers');
     const plansBeforeFailedCommit=native.plans.length;
-    await assert.rejects(()=>downloadChapters(repairStory,'1',()=>{},async()=>{},undefined,undefined,undefined,undefined,false,false,true,()=>{throw Error('Queue checkpoint failed');}),/Queue checkpoint failed/);
+    await assert.rejects(()=>downloadChapters(repairStory,'1',()=>{},async()=>{},{onNativeHandoff:()=>{throw Error('Queue checkpoint failed');}}),/Queue checkpoint failed/);
     assert.equal(native.plans.length,plansBeforeFailedCommit,'a failed queue checkpoint cannot launch an untracked native writer');
     new File(storage.chapterDirectory('repair','1'),'001.webp').write('damaged');
     const nativePlanCount=native.plans.length;
-    await downloadChapters(repairStory,'1',()=>{},async()=>{},undefined,['1'],undefined,undefined,false,false,false);
+    await downloadChapters(repairStory,'1',()=>{},async()=>{},{planned:['1'],transfer:'inline'});
     assert.equal(native.plans.length,nativePlanCount,'reader downloads do not replace an existing Android series plan');
     assert.equal(storage.chapterIntact('repair','1'),true,'reader fallback saves complete verified original panels');
     const kakalotStory=storage.loadCatalog().find(item=>item.slug==='mangakakalot-example');
     await downloadChapters(kakalotStory,'1',()=>{},async()=>{});
     assert.equal(native.plans.at(-1).chapters[0].files[0].referer,'https://www.mangakakalot.gg/','Android transfer plans use the same working image referrer as covers');
+    const savedQueue = storage.loadDownloads();
+    const scanned = await refreshSeries(repairStory,async()=>{});
+    storage.mergeCatalog([scanned]);
+    const requestsAfterScan = requests.length;
+    const handoffOptions = {planned:['1'], automaticRelease:true, transfer:'native-handoff', useFreshChapterList:true,
+      onChapterSaved:()=>assert.fail('background scans return as soon as Android accepts the plan'),
+    };
+    await downloadChapters(scanned,'1',()=>{},async()=>{},handoffOptions);
+    assert.deepEqual(requests.slice(requestsAfterScan),['https://api.asurascans.com/api/series/repair/chapters/1'],
+      'background preparation loads chapter content without repeating series requests');
+    assert.equal(native.plans.at(-1).allowMetered,false);
+    assert.equal(native.plans.at(-1).automatic,true);
+    assert.deepEqual(storage.loadDownloads().find(job=>job.series.slug==='repair')?.chapters,['1'],'the foreground queue can recover the background handoff');
+    const handoffCount = native.plans.length;
+    await assert.rejects(()=>downloadChapters({...scanned,lockedChapterIds:['1']},'1',()=>{},async()=>{},handoffOptions),/public chapter is unavailable/);
+    const cancelledScan = new AbortController();
+    cancelledScan.abort();
+    await assert.rejects(()=>downloadChapters(scanned,'1',()=>{},async()=>{},{...handoffOptions,signal:cancelledScan.signal}),{name:'AbortError'});
+    assert.equal(native.plans.length,handoffCount,'locked or cancelled work never reaches the native queue');
+    storage.patchDownloads({ remove:['repair'] });
+    assert.deepEqual(storage.loadDownloads(),savedQueue,'removing the handoff preserves unrelated queue entries');
     console.log('Selective damaged-panel repair and native transfer-plan checks passed');
 
   } finally { scraperHook.deregister(); storage.toggleSaved('example','bookmarked'); }
@@ -697,16 +745,16 @@ export async function fetch(url,options={}){
     "expo-background-task": `export const BackgroundTaskResult={Success:1,Failed:2}; export const registrations=[];export let removals=0;export async function registerTaskAsync(name,options){registrations.push(options);} export async function unregisterTaskAsync(){removals++;}`,
     "expo-task-manager": `export let task; export function defineTask(name,callback){task=callback;} let options=null;export function registration(value){options=value;}export async function getTaskOptionsAsync(){return options;}export async function isTaskRegisteredAsync(){return options!==null;}`,
     "@react-native-community/netinfo": `export let network={type:'cellular',isConnected:true}; export function setNetwork(value){network=value;} export default {fetch:async()=>network};`,
-    "react-native": `export const AppState={currentState:'background'}; export const Alert={alert:(title,text,buttons)=>buttons.find(button=>button.text==='No').onPress()};`,
+    "react-native": `export const AppState={currentState:'background',addEventListener:()=>({remove(){}})}; export const Alert={alert:(title,text,buttons)=>buttons.find(button=>button.text==='No').onPress()};`,
     "./background-downloads": `export let backgroundTransfers=null;export function enable(){backgroundTransfers={};}export function transferStates(){return {};}`,
-    "./scraper": `export const downloaded=[];export async function downloadChapters(...args){downloaded.push(args);} export const attempted=[]; export async function refreshSeries(item){attempted.push(item.slug);if(item.slug==='bad')throw Error('404');return {...item,chapterIds:['1','2'],chapterCount:2,detailsCached:true};}`,
+    "./scraper": `export const downloaded=[];export async function downloadChapters(...args){downloaded.push(args);} export const attempted=[]; let beforeRefresh=()=>{}; export function setBeforeRefresh(callback){beforeRefresh=callback;} export async function refreshSeries(item){attempted.push(item.slug);beforeRefresh();if(item.slug==='bad')throw Error('404');return {...item,chapterIds:['1','2'],chapterCount:2,detailsCached:true};}`,
   };
   const nativeHook = registerHooks({ resolve(specifier, context, next) {
     if (mocks[specifier] && (specifier !== "./scraper" || context.parentURL?.endsWith("/releases.ts"))) return {url:`data:text/javascript,${encodeURIComponent(mocks[specifier])}`,shortCircuit:true};
     return next(specifier,context);
   } });
   try {
-    const { notifyReleases, removeLegacyReleaseSchedule, refreshTrackedReleases } = await import('../src/lib/releases.ts');
+    const { notifyReleases, configureBackgroundReleaseChecks, refreshTrackedReleases } = await import('../src/lib/releases.ts');
     const notifications = await import('expo-notifications');
     const tasks = await import('expo-task-manager');
     storage.savePreferences({...storage.loadPreferences(),releaseNotifications:true});
@@ -756,23 +804,21 @@ export async function fetch(url,options={}){
     const scheduler = await import('expo-background-task');
     const refresher = await import(`data:text/javascript,${encodeURIComponent(mocks['./scraper'])}`);
     tasks.registration({minimumInterval:120});
-    assert.equal(await tasks.task(),1,'a legacy background wakeup becomes a no-op');
-    assert.equal(scheduler.removals,1);
-    assert.deepEqual(refresher.attempted,[],'a legacy wakeup makes no provider requests');
-    tasks.registration({minimumInterval:60});
-    await removeLegacyReleaseSchedule();
-    assert.equal(scheduler.removals,2,'opening the app removes the legacy registration');
+    assert.equal(await tasks.task(),1,'a wakeup is harmless without native downloads');
+    assert.deepEqual(refresher.attempted,[]);
+    await configureBackgroundReleaseChecks();
+    assert.equal(scheduler.removals,1,'remove inactive schedules');
     tasks.registration(null);
-    await removeLegacyReleaseSchedule();
-    assert.equal(scheduler.registrations.length,0,'no new schedules are registered');
-    assert.equal(scheduler.removals,2,'unregistered installs need no migration');
+    await configureBackgroundReleaseChecks();
+    assert.equal(scheduler.registrations.length,0,'no schedules without native downloads');
+    assert.equal(scheduler.removals,1);
 
     const net = await import('@react-native-community/netinfo');
     const {AppState,Alert} = await import('react-native');
     AppState.currentState='active';
     const { networkGuard: releaseGuard } = await import('../src/lib/network.ts');
     storage.savePreferences({...storage.loadPreferences(),mobileData:'ask',releaseNotifications:false});
-    storage.saveCatalog([{...story,slug:'bad'},{...story,slug:'good',chapterIds:['1']},{...story,slug:'untracked'}]);
+    storage.saveCatalog([{...story,slug:'bad'},{...story,slug:'good',chapterIds:['1'],chapterCount:1},{...story,slug:'untracked'}]);
     tools.updateStoryOptions('bad',{bookmarked:true});
     tools.updateStoryOptions('good',{autoDownload:true});
     storage.saveReleaseSnapshot('good',['1']);
@@ -805,8 +851,59 @@ export async function fetch(url,options={}){
     AppState.currentState='background';
     await assert.rejects(()=>refreshTrackedReleases(releaseGuard('Check releases?',true),()=>{}),{name:'NetworkPaused'});
     assert.equal(refresher.attempted.length,6,'backgrounding prevents another provider request');
+    const transfers = await import(`data:text/javascript,${encodeURIComponent(mocks['./background-downloads'])}`);
+    transfers.enable();
+    await configureBackgroundReleaseChecks();
+    assert.deepEqual(scheduler.registrations,[{minimumInterval:120}]);
+    tasks.registration({minimumInterval:120});
+    await configureBackgroundReleaseChecks();
+    assert.equal(scheduler.registrations.length,1,'unchanged settings keep the existing schedule');
+    net.setNetwork({type:'cellular',isConnected:true});
+    assert.equal(await tasks.task(),1);
+    assert.equal(refresher.attempted.length,6,'background checks wait for unmetered Wi-Fi');
+    net.setNetwork({type:'wifi',isConnected:true,details:{isConnectionExpensive:false}});
+    storage.saveDownloadStop('good',true);
+    await tasks.task();
+    assert.equal(refresher.downloaded.length,0,'a stopped story is never automatically queued');
+    storage.saveDownloadStop('good',false);
+    await tasks.task();
+    assert.deepEqual(refresher.attempted.slice(6),['good','good'],'background checks only scan Auto-download titles');
+    assert.deepEqual(refresher.downloaded.map(([item,,,,options])=>[item.slug,options.planned,options.automaticRelease,options.transfer,options.useFreshChapterList]),[['good',['2'],true,'native-handoff',true]],'new releases are handed off with the list from the same scan');
     AppState.currentState='active';
-    console.log('Foreground release checks, network policy, and legacy schedule cleanup passed');
+    await tasks.task();
+    assert.equal(refresher.attempted.length,8,'a foreground app owns its own release checks');
+    storage.savePreferences({...storage.loadPreferences(),autoSync:false});
+    await configureBackgroundReleaseChecks();
+    assert.equal(scheduler.removals,2,'turning off automatic checks removes the schedule');
+    storage.savePreferences({...storage.loadPreferences(),autoSync:true});
+    console.log('Foreground and background release checks, scheduling, and network policy passed');
+    const previousCatalog = storage.catalogMetadata();
+    storage.saveCatalog([{...story,slug:'early'},{...story,slug:'late'}]);
+    tools.updateStoryOptions('early',{autoDownload:true});
+    tools.updateStoryOptions('late',{autoDownload:true});
+    AppState.currentState='background';
+    const realSetTimeout = globalThis.setTimeout;
+    let expire;
+    globalThis.setTimeout = (callback,delay,...args) => {
+      if (delay === 4 * 60_000) {
+        expire=callback;
+        return realSetTimeout(()=>{},delay);
+      }
+      return realSetTimeout(callback,delay,...args);
+    };
+    refresher.setBeforeRefresh(()=>expire());
+    try {
+      const before = refresher.attempted.length;
+      assert.equal(await tasks.task(),1);
+      assert.equal(await tasks.task(),1);
+      assert.deepEqual(refresher.attempted.slice(before),['early','late'],'a deadline moves the next wakeup past the slow title');
+      assert.equal(storage.loadReleaseScanCursor(),'late');
+    } finally {
+      globalThis.setTimeout=realSetTimeout;
+      refresher.setBeforeRefresh(()=>{});
+      AppState.currentState='active';
+      storage.saveCatalog(previousCatalog);
+    }
     notifications.allow();storage.savePreferences({...storage.loadPreferences(),releaseNotifications:true});
     const alertBad={...story,slug:'alert-fail',chapterIds:['1','2'],chapterCount:2}, alertGood={...alertBad,slug:'alert-good'};
     for(const item of [alertBad,alertGood]){tools.updateStoryOptions(item.slug,{bookmarked:true,notifyReleases:true});storage.saveReleaseSnapshot(item.slug,['1']);}

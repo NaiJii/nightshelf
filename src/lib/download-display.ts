@@ -1,9 +1,9 @@
 import { selectChapters } from "./parser";
-import type { DownloadJob } from "./download-queue";
+import type { DownloadJob } from "./download-ledger";
 
-export function queuedChapters(job: DownloadJob): string[] {
+export function queuedChapters(job: DownloadJob, chapterIds = job.series.chapterIds): string[] {
   if (job.chapters) return job.chapters;
-  try { return selectChapters((job.series.chapterIds || []).map(id => ({id,url:""})), job.selection).map(chapter => chapter.id); }
+  try { return selectChapters((chapterIds || []).map(id => ({id,url:""})), job.selection).map(chapter => chapter.id); }
   catch { return []; }
 }
 export function chapterDownloadStatus(jobs: DownloadJob[], slug: string, chapter: string): DownloadJob["status"] | "stopped" {

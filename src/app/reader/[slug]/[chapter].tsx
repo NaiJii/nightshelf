@@ -4,7 +4,7 @@ import { ActivityIndicator, Animated, AppState, ScrollView, Text, View } from "r
 import { router, Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { WebView } from "react-native-webview";
-import { chapterDirectory, chapterFiles, chapterIntact, chapterReadState, localChapters, novelChapter, readingHistory, savePosition } from "../../../lib/storage";
+import { chapterDirectory, chapterIntact, chapterReadState, localChapters, novelChapter, readingHistory, savePosition } from "../../../lib/storage";
 import type { PanelPosition } from "../../../lib/storage";
 import { chapterList, chapterListCached, chapterProgress, releaseLabel } from "../../../lib/parser";
 import { readerChapterHtml, readerHtml } from "../../../lib/reader-html";
@@ -20,6 +20,8 @@ function persistPosition(slug: string, chapter: string, fraction: number, panel?
   if (panel) savePosition(slug, chapter, fraction, panel); else savePosition(slug, chapter, fraction);
 }
 
+type ReaderProgress = { chapter: string; fraction: number; panel?: PanelPosition };
+
 function ReaderChrome({ hidden, edge, children }: { hidden: boolean; edge: "top" | "bottom"; children: React.ReactNode }) {
   const [value] = useState(() => new Animated.Value(hidden ? 0 : 1));
   useEffect(() => {
@@ -31,15 +33,15 @@ function ReaderChrome({ hidden, edge, children }: { hidden: boolean; edge: "top"
 }
 
 export default function ReaderScreen() {
-  const params = useLocalSearchParams<{ slug: string; chapter: string; title?: string; entry?: string; transition?: string }>();
+  const params = useLocalSearchParams<{ slug: string; chapter: string; title?: string; entry?: string }>();
   return <ReaderSession key={`${params.slug}/${params.chapter}`} {...params} />;
 }
-function ReaderSession(params: { slug: string; chapter: string; title?: string; entry?: string; transition?: string }) {
+function ReaderSession(params: { slug: string; chapter: string; title?: string; entry?: string }) {
   const [hidden, setHidden] = useState(true);
   const [optionsOpen, setOptionsOpen] = useState(false);
   return <><Stack.Screen options={{ statusBarHidden: hidden, navigationBarHidden: hidden }} /><ChapterReader hidden={hidden} setHidden={setHidden} optionsOpen={optionsOpen} setOptionsOpen={setOptionsOpen} key={`${params.slug}/${params.chapter}`} {...params} /></>;
 }
-function ChapterReader({ slug, chapter: initialChapter, title, entry, transition, hidden, setHidden, optionsOpen, setOptionsOpen }: { hidden: boolean; setHidden: (value: boolean) => void; optionsOpen: boolean; setOptionsOpen: (value: boolean) => void; slug: string; chapter: string; title?: string; entry?: string; transition?: string }) {
+function ChapterReader({ slug, chapter: initialChapter, title, entry, hidden, setHidden, optionsOpen, setOptionsOpen }: { hidden: boolean; setHidden: (value: boolean) => void; optionsOpen: boolean; setOptionsOpen: (value: boolean) => void; slug: string; chapter: string; title?: string; entry?: string }) {
   const [chapter, setChapter] = useState(initialChapter);
   const currentChapter = useRef(initialChapter);
   const visited = useRef(new Set([initialChapter]));
@@ -47,37 +49,49 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
   const [chapterState, setChapterState] = useState(() => ({ chapter, ...chapterReadState(slug, chapter) }));
   const local = chapterState.chapter === chapter ? chapterState : chapterReadState(slug, chapter);
   const files = local.files;
-  const novel = useMemo(() => local.complete ? novelChapter(slug, chapter) : null, [slug, chapter, local.complete]);
+  const novel = useMemo(() => local.complete && !files.length ? novelChapter(slug, chapter) : null, [slug, chapter, local.complete, files.length]);
   const { preferences, updatePreferences, read, completeChapter, setReadStatus, catalog, loadDetails, cancelDetails, fetchReaderChapter, leaveChapter, saved, toggleStory, setStoryOptions, setStoryNotifications, detailsLoading, detailsErrors, startDownload } = useShelf();
   const showSheet = useActionSheet();
   const downloads = useDownloads(true);
   const showDownloads = useDownloadDrawer();
   const [page, setPage] = useState(1);
   const [error, setError] = useState("");
-  const [position] = useState(() => entry === "end" ? 1 : entry === "start" ? 0 : chapterProgress(readingHistory()[slug], chapter));
-  const [html] = useState(() => readerHtml(files, position, novel, preferences.novelFontSize, preferences.novelTheme, initialChapter, local.complete));
+  const [initial] = useState(() => {
+    const history = entry ? undefined : readingHistory()[slug];
+    const position = entry === "end" ? 1 : entry === "start" ? 0 : chapterProgress(history, initialChapter);
+    const panel = history?.chapters?.[initialChapter]?.panel || (history?.chapter === initialChapter ? history.panel : undefined);
+    const html = readerHtml(files, position, novel, preferences.novelFontSize, preferences.novelTheme, initialChapter, local.complete);
+    return { position, panel, html, hasContent: Boolean(files.length || novel) };
+  });
   const baseUrl = `${chapterDirectory(slug, initialChapter).uri.replace(/\/$/, "")}/`;
-  const webSource = useMemo(() => ({ html, baseUrl }), [html, baseUrl]);
+  const webSource = useMemo(() => ({ html: initial.html, baseUrl }), [initial.html, baseUrl]);
   const web = useRef<WebView>(null);
   const loading = useRef(true);
+  const hasLoaded = useRef(false);
   const published = useRef(new Map<string, string>());
   const scrubberBottom = useRef(96);
   const lastProgressWrite = useRef(0);
-  const pendingProgress = useRef<{ chapter: string; fraction: number; panel?: PanelPosition } | null>(null);
+  const pendingProgress = useRef<ReaderProgress | null>(null);
+  const lastSavedProgress = useRef<ReaderProgress | null>(null);
   const flushProgress = useCallback(() => {
     const pending = pendingProgress.current;
-    if (pending && !manualUnread.current.has(pending.chapter)) persistPosition(slug, pending.chapter, pending.fraction, pending.panel);
+    if (pending && !manualUnread.current.has(pending.chapter)) {
+      const saved = lastSavedProgress.current;
+      if (saved?.chapter !== pending.chapter || saved.fraction !== pending.fraction ||
+        saved.panel?.index !== pending.panel?.index || saved.panel?.offset !== pending.panel?.offset) {
+        persistPosition(slug, pending.chapter, pending.fraction, pending.panel);
+        lastSavedProgress.current = pending;
+        lastProgressWrite.current = Date.now();
+      }
+    }
     pendingProgress.current = null;
   }, [slug]);
   useEffect(() => flushProgress, [flushProgress]);
   const recordProgress = useCallback((id: string, fraction: number, complete: boolean, panel?: PanelPosition) => {
     if (!Number.isFinite(fraction) || manualUnread.current.has(id)) return;
-    const value = Math.max(0, Math.min(1, fraction)), now = Date.now();
-    pendingProgress.current = {chapter:id,fraction:value,panel};
-    if (complete || fraction === 0 || now - lastProgressWrite.current >= 1500) {
-      persistPosition(slug, id, value, panel); lastProgressWrite.current = now;
-    }
-  }, [slug]);
+    pendingProgress.current = { chapter: id, fraction: Math.max(0, Math.min(1, fraction)), panel };
+    if (complete || fraction === 0 || Date.now() - lastProgressWrite.current >= 1500) flushProgress();
+  }, [flushProgress]);
   const repair = useRef<AbortController | null>(null);
   const controlsError = useReaderConveniences(web, Boolean(files.length || novel));
   const focused = useRef(false);
@@ -91,54 +105,53 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
   const neighbors = useRef({ previous, next });
   useEffect(() => { neighbors.current = { previous, next }; }, [previous, next]);
   const attach = useCallback((id: string) => {
-    const state = chapterReadState(slug, id), text = novelChapter(slug, id);
-    if (!state.files.length && !text && !downloads.some(job => job.series.slug === slug && queuedChapters(job).includes(id))) return;
     if (loading.current) return;
+    const state = chapterReadState(slug, id);
+    const text = state.complete && !state.files.length ? novelChapter(slug, id) : null;
+    if (!state.files.length && !text && !downloads.some(job => job.series.slug === slug && queuedChapters(job).includes(id))) return;
     const content = readerChapterHtml(state.files, text);
     web.current?.injectJavaScript(`window.readerAttachChapter?.(${JSON.stringify(id)},${JSON.stringify(content)},${state.complete},${state.total});true;`);
   }, [slug, downloads]);
-  const navigation = useReaderNavigation(slug, title, next, transition, false, (id, end) => {
-    if (!preferences.readerContinuous) {
-      router.replace({ pathname: "/reader/[slug]/[chapter]", params: { slug, chapter: id, title, entry: end ? "end" : "start", transition: id } });
-      return;
-    }
-    pendingOpen.current = { chapter: id, end };
-    web.current?.injectJavaScript(`window.readerOpenChapter?.(${JSON.stringify(id)},${end});true;`);
-    attach(id);
-  }, chapters[index + 2], chapter);
+  const navigation = useReaderNavigation(slug, title, {
+    next, afterNext: chapters[index + 2], readingChapter: chapter,
+    onOpen(id, end) {
+      pendingOpen.current = { chapter: id, end };
+      web.current?.injectJavaScript(`window.readerOpenChapter?.(${JSON.stringify(id)},${end});true;`);
+      attach(id);
+    },
+  });
   const syncNeighbors = () => {
-    web.current?.injectJavaScript(`window.readerSetNeighbors?.(${JSON.stringify(preferences.readerContinuous ? [previous, next] : [])},${preferences.readerContinuous});true;`);
-    if (preferences.readerContinuous) {
-      if (previous) attach(previous);
-      if (next) attach(next);
-    }
+    web.current?.injectJavaScript(`window.readerSetNeighbors?.(${JSON.stringify([previous, next])});true;`);
+    if (previous) attach(previous);
+    if (next) attach(next);
   };
-  useEffect(syncNeighbors, [attach, previous, next, preferences.readerContinuous, item?.localChapters]);
+  useEffect(syncNeighbors, [attach, previous, next, item?.localChapters]);
   const downloadStatusScript = [...new Set([chapter, previous, next].filter((id): id is string => Boolean(id)))].map(id => `window.readerSetDownloadStatus?.(${JSON.stringify(id)},${JSON.stringify(chapterDownloadStatus(downloads, slug, id))});`).join("") + "true;";
   useEffect(() => { web.current?.injectJavaScript(downloadStatusScript); }, [downloadStatusScript]);
   // Watch the current chapter only while incomplete or while this story is queued.
   // Existing panels stay mounted; new committed panels are appended in place.
   useEffect(() => {
+    if (local.complete && !downloads.some(job => job.series.slug === slug)) return;
     const refresh = () => {
       if (!focused.current || AppState.currentState !== "active") return;
       const next = { chapter, ...chapterReadState(slug, chapter) };
       setChapterState(current => JSON.stringify(current) === JSON.stringify(next) ? current : next);
       setIntact(next.complete);
       if (!loading.current) {
-        const text = novelChapter(slug, chapter), signature = JSON.stringify([{ files: next.files, total: next.total, complete: next.complete }, text]);
+        const text = next.complete && !next.files.length ? novelChapter(slug, chapter) : null;
+        const signature = JSON.stringify([{ files: next.files, total: next.total, complete: next.complete }, text]);
         if (published.current.get(chapter) !== signature) {
           published.current.set(chapter, signature);
           web.current?.injectJavaScript(`window.readerUpdateChapter?.(${JSON.stringify(chapter)},${JSON.stringify(readerChapterHtml(next.files, text))},${next.complete},${next.total});true;`);
         }
-        if (preferences.readerContinuous) { if (neighbors.current.previous) attach(neighbors.current.previous); if (neighbors.current.next) attach(neighbors.current.next); }
+        for (const id of Object.values(neighbors.current)) if (id) attach(id);
         web.current?.injectJavaScript(downloadStatusScript);
       }
     };
     refresh();
-    if (local.complete && !downloads.some(job => job.series.slug === slug)) return;
     const timer = setInterval(refresh, 1000);
     return () => clearInterval(timer);
-  }, [slug, chapter, local.complete, downloads, attach, preferences.readerContinuous, downloadStatusScript]);
+  }, [slug, chapter, local.complete, downloads, attach, downloadStatusScript]);
   const latest = chapters.at(-1);
   const ending = item && latest ? {
     chapter: latest,
@@ -172,10 +185,11 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
   }, [flushProgress, setHidden]));
 
   useEffect(() => {
-    const history = readingHistory()[slug];
-    const panel = !entry ? history?.chapters?.[initialChapter]?.panel || (history?.chapter === initialChapter ? history.panel : undefined) : undefined;
-    if (chapterFiles(slug, initialChapter).length || novelChapter(slug, initialChapter)) persistPosition(slug, initialChapter, position, panel);
-  }, [initialChapter, position, slug, entry]);
+    if (initial.hasContent) {
+      recordProgress(initialChapter, initial.position, true, initial.panel);
+      lastProgressWrite.current = 0;
+    }
+  }, [initialChapter, initial, recordProgress]);
 
   useEffect(() => { web.current?.injectJavaScript(`window.readerChromeVisible=${!hidden};window.readerUpdateControls?.();true;`); }, [hidden]);
 
@@ -190,16 +204,24 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
       onLoadStart={() => { loading.current = true; published.current.clear(); }}
       onLoadEnd={() => {
         const id = currentChapter.current;
-        const history = readingHistory()[slug];
-        const fraction = pendingProgress.current?.chapter === id ? pendingProgress.current.fraction : chapterProgress(history, id);
+        const firstLoad = !hasLoaded.current && id === initialChapter;
+        const history = firstLoad ? undefined : readingHistory()[slug];
+        const pending = pendingProgress.current?.chapter === id ? pendingProgress.current : null;
+        const fraction = pending?.fraction ?? (firstLoad ? initial.position : chapterProgress(history, id));
         loading.current = false;
-        const local = chapterReadState(slug, id);
-        web.current?.injectJavaScript(`window.readerUpdateChapter?.(${JSON.stringify(id)},${JSON.stringify(readerChapterHtml(local.files, novelChapter(slug, id)))},${local.complete},${local.total});${downloadStatusScript}`);
+        if (hasLoaded.current || id !== initialChapter || !local.complete) {
+          const state = chapterReadState(slug, id);
+          const text = state.complete && !state.files.length ? novelChapter(slug, id) : null;
+          web.current?.injectJavaScript(`window.readerUpdateChapter?.(${JSON.stringify(id)},${JSON.stringify(readerChapterHtml(state.files, text))},${state.complete},${state.total});${downloadStatusScript}`);
+        } else {
+          web.current?.injectJavaScript(downloadStatusScript);
+        }
+        hasLoaded.current = true;
         syncNeighbors();
         if (id !== initialChapter) pendingOpen.current = {chapter:id,end:false,fraction};
-        web.current?.injectJavaScript(`window.readerActive=${focused.current && AppState.currentState === "active"};window.readerChromeVisible=${!hidden};window.readerContinuous=${preferences.readerContinuous};window.readerScrubberBottom=${scrubberBottom.current};window.readerUpdateControls?.();${endingScript}window.readerSetAppearance?.(${preferences.novelFontSize},${JSON.stringify(preferences.novelTheme)});window.readerRestorePosition?.(${JSON.stringify(id)},${fraction});true;`);
+        web.current?.injectJavaScript(`window.readerActive=${focused.current && AppState.currentState === "active"};window.readerChromeVisible=${!hidden};window.readerScrubberBottom=${scrubberBottom.current};window.readerUpdateControls?.();${endingScript}window.readerSetAppearance?.(${preferences.novelFontSize},${JSON.stringify(preferences.novelTheme)});window.readerRestorePosition?.(${JSON.stringify(id)},${fraction});true;`);
         if (id !== initialChapter) attach(id);
-        const savedPanel = pendingProgress.current?.chapter === id ? pendingProgress.current.panel : history?.chapters?.[id]?.panel;
+        const savedPanel = pending ? pending.panel : firstLoad ? initial.panel : history?.chapters?.[id]?.panel;
         if (savedPanel && (id !== initialChapter || !entry)) web.current?.injectJavaScript(`window.readerRestorePanel?.(${JSON.stringify(id)},${JSON.stringify(savedPanel)});true;`);
       }}
       onError={() => setError("Could not open the saved chapter. Try reopening it.")}
@@ -241,15 +263,15 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
             if (pending && pending.chapter === data.attachedChapter && focused.current) web.current?.injectJavaScript(pending.fraction === undefined ? `window.readerOpenChapter?.(${JSON.stringify(pending.chapter)},${pending.end});true;` : `window.readerRestorePosition?.(${JSON.stringify(pending.chapter)},${pending.fraction});true;`);
             return;
           }
+          if (data.controls === "show" || data.controls === "hide") {
+            if (focused.current && AppState.currentState === "active") { setHidden(data.controls === "hide"); if (data.controls === "hide") setOptionsOpen(false); }
+            return;
+          }
           // An adjacent section can finish loading or report progress before React rerenders.
           const sourceChapter = typeof data.chapter === "string" && data.chapter ? data.chapter : currentChapter.current;
           const source = sourceChapter === chapter ? local : chapterReadState(slug, sourceChapter);
           const sourceFiles = source.files;
           const sourceIntact = sourceChapter === chapter ? intact : source.complete;
-          if (data.controls === "show" || data.controls === "hide") {
-            if (focused.current && AppState.currentState === "active") { setHidden(data.controls === "hide"); if (data.controls === "hide") setOptionsOpen(false); }
-            return;
-          }
           if (Number.isInteger(data.repair) && data.repair >= 0 && data.repair < sourceFiles.length && focused.current && AppState.currentState === "active") {
             if (repair.current) return;
             const page = data.repair, controller = new AbortController(); repair.current = controller;
@@ -257,7 +279,7 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
             state(true,"Preparing repair…");
             void navigation.cancel().then(async()=>{
               if (!focused.current || controller.signal.aborted) return;
-              await fetchReaderChapter(slug,sourceChapter,false,controller.signal,message=>state(true,message),page);
+              await fetchReaderChapter(slug,sourceChapter,false,controller.signal,message=>state(true,message),{repairPage:page});
               if (focused.current && !controller.signal.aborted) web.current?.injectJavaScript(`window.readerReloadPanel?.(${page},${JSON.stringify(sourceChapter)});true;`);
             }).catch(failure=>state(false,`${failure instanceof Error?failure.message:"Repair failed"} · Tap to retry`)).finally(()=>{if(repair.current===controller)repair.current=null;});
             return;
@@ -268,8 +290,7 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
           if (!sourceFiles.length && !(sourceChapter === chapter ? novel : source.complete)) return;
           if (data.snapshot === true && focused.current && visited.current.has(sourceChapter) && Number.isFinite(data.fraction) && !manualUnread.current.has(sourceChapter)) {
             if (data.complete === true && chapterIntact(slug, sourceChapter)) completeChapter(slug, sourceChapter);
-            persistPosition(slug, sourceChapter, Math.max(0, Math.min(1, data.fraction)), data.panel);
-            pendingProgress.current = null;
+            recordProgress(sourceChapter, data.fraction, true, data.panel);
             return;
           }
           if (!focused.current || AppState.currentState !== "active") return;
@@ -305,7 +326,15 @@ function ChapterReader({ slug, chapter: initialChapter, title, entry, transition
     <ReaderChrome hidden={hidden} edge="bottom"><SafeAreaView edges={["bottom", "left", "right"]} onLayout={event => { scrubberBottom.current = event.nativeEvent.layout.height + 8; web.current?.injectJavaScript(`window.readerScrubberBottom=${scrubberBottom.current};window.readerUpdateControls?.();true;`); }} style={{ backgroundColor: color.surface }}>
     <View style={[ui.row, { paddingHorizontal: 18, paddingVertical: 10, justifyContent: "space-between" }]}>
       <Pressable accessibilityLabel="Previous chapter" disabled={!previous || navigation.busy} onPress={() => navigation.go(previous, false, true)} style={{ padding: 12, opacity: previous ? 1 : 0.25 }}><Icon name="play-skip-back" size={20} />{previous && !chaptersSaved(previous) && <Icon name="download-outline" size={12} tint={color.lilac} />}</Pressable>
-      <Pressable accessibilityRole="checkbox" accessibilityLabel="Chapter read" accessibilityState={{ checked: Boolean(read[slug]?.[chapter]) }} onPress={() => { const value = !read[slug]?.[chapter]; if (value) manualUnread.current.delete(chapter); else manualUnread.current.add(chapter); setReadStatus(slug, [chapter], value); }} style={[ui.row, { paddingVertical: 12, gap: 6 }]}><Icon name={read[slug]?.[chapter] ? "checkmark-circle" : "checkmark-circle-outline"} size={19} tint={read[slug]?.[chapter] ? "#65cba1" : color.muted} /><Text style={{ color: color.muted, fontSize: 12 }}>{read[slug]?.[chapter] ? "Read · mark unread" : "Mark as read"}</Text></Pressable>
+      <Pressable accessibilityRole="checkbox" accessibilityLabel="Chapter read" accessibilityState={{ checked: Boolean(read[slug]?.[chapter]) }} onPress={() => {
+        const value = !read[slug]?.[chapter];
+        if (value) manualUnread.current.delete(chapter);
+        else {
+          manualUnread.current.add(chapter);
+          if (lastSavedProgress.current?.chapter === chapter) lastSavedProgress.current = null;
+        }
+        setReadStatus(slug, [chapter], value);
+      }} style={[ui.row, { paddingVertical: 12, gap: 6 }]}><Icon name={read[slug]?.[chapter] ? "checkmark-circle" : "checkmark-circle-outline"} size={19} tint={read[slug]?.[chapter] ? "#65cba1" : color.muted} /><Text style={{ color: color.muted, fontSize: 12 }}>{read[slug]?.[chapter] ? "Read · mark unread" : "Mark as read"}</Text></Pressable>
       <Pressable accessibilityLabel="Next chapter" disabled={!next || navigation.busy} onPress={() => navigation.go(next)} style={{ padding: 12, opacity: next ? 1 : 0.25 }}><Icon name="play-skip-forward" size={20} />{next && !chaptersSaved(next) && <Icon name="download-outline" size={12} tint={color.lilac} />}</Pressable>
     </View></SafeAreaView></ReaderChrome>
   </View>;

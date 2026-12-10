@@ -139,10 +139,4 @@ export const asura: Provider<Cursor> = {
     return { kind: "images", assets: urls.map(url => ({ url, referer: chapter.url, agent: MOBILE_AGENT })) };
   },
   async featured(context) { return parseAsuraFeatured(await context.text("https://asurascans.com/")); },
-  async rankings(kind, period, context) {
-    const url = kind === "comic" ? `${API}/trending/${period}?limit=10` : `${API}/novel-series?limit=10&sort=popular&period=${period}`;
-    const result = await context.json(url) as { data?: unknown };
-    if (!Array.isArray(result.data) || !result.data.length) throw new Error("Rankings unavailable.");
-    return result.data.map(raw => parseApiSeries(raw, kind)).filter((item): item is Series => Boolean(item));
-  },
 };

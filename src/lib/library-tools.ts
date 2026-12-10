@@ -1,15 +1,16 @@
 import { readJson, writeJson } from "./json-store";
 import { Directory, File, Paths } from "expo-file-system";
 import { chapterListCached } from "./parser";
-import type { SavedStory, SourceId } from "./parser";
+import type { SavedStory, Series, SourceId } from "./parser";
 import { sourceIdForUrl } from "./provider-info";
+import { panelFilename } from "./panel-paths";
 import { throwIfAborted, yieldToForeground } from "./request-control";
 import { readDeletionDue } from "./read-retention";
-import { catalogMetadata, chapterDirectory, chapterFiles, COVERS, LIBRARY, loadCatalog, loadCatalogAsync, ROOT, savedStories, releaseSnapshots, releaseUpdates, loadPreferences, readChapters, localChapters, deleteChapters } from "./storage";
+import { catalogMetadata, chapterDirectory, chapterReadState, COVERS, LIBRARY, loadCatalog, loadCatalogAsync, ROOT, savedStories, releaseSnapshots, releaseUpdates, loadPreferences, readChapters, localChapters, deleteChapters } from "./storage";
 
-export async function cleanupReadDownloads(blocked: (slug: string) => boolean): Promise<number> {
-  if (!loadPreferences().deleteAfterReading) return 0;
-  let removed = 0;
+export async function cleanupReadDownloads(blocked: (slug: string) => boolean): Promise<string[]> {
+  if (!loadPreferences().deleteAfterReading) return [];
+  const changed: string[] = [];
   for (const slug of Object.keys(readChapters())) {
     await new Promise(resolve => setTimeout(resolve, 0));
     if (!loadPreferences().deleteAfterReading) break;
@@ -17,23 +18,22 @@ export async function cleanupReadDownloads(blocked: (slug: string) => boolean): 
     try {
       const ledger = readChapters()[slug] || {};
       const expired = localChapters(slug).filter(id => readDeletionDue(ledger[id]));
-      if (expired.length) { deleteChapters(slug, expired); removed += expired.length; }
+      if (expired.length) { deleteChapters(slug, expired); changed.push(slug); }
     } catch { /* Keep files on failure and retry at the next cleanup. */ }
   }
-  return removed;
+  return changed;
 }
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "Unknown";
   return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 ** 2 ? `${Math.round(bytes / 1024 ** 2)} MB` : `${Math.ceil(bytes / 1024)} KB`;
 }
-export function folderBytes(folder: Directory, excludePartials = false): number {
+function folderBytes(folder: Directory): number {
   if (!folder.exists) return 0;
-  return folder.list().reduce((sum, file) => sum + (file instanceof Directory ? folderBytes(file, excludePartials) : excludePartials && file.name.endsWith(".part") ? 0 : file.size || 0), 0);
+  return folder.list().reduce((sum, file) => sum + (file instanceof Directory ? folderBytes(file) : file.size || 0), 0);
 }
 export function freeBytes(): number { return Paths.availableDiskSpace; }
-export function libraryBytes(excludePartials = false): number { return folderBytes(LIBRARY, excludePartials); }
-export async function folderBytesAsync(folder: Directory, signal?: AbortSignal, excludePartials = false): Promise<number> {
+async function folderBytesAsync(folder: Directory, signal?: AbortSignal, excludePartials = false): Promise<number> {
   const pending = [folder]; let total = 0;
   while (pending.length) {
     const next = pending.pop()!;
@@ -50,13 +50,10 @@ export async function folderBytesAsync(folder: Directory, signal?: AbortSignal, 
   return total;
 }
 export async function libraryBytesAsync(signal?: AbortSignal, excludePartials = false): Promise<number> { return folderBytesAsync(LIBRARY, signal, excludePartials); }
-export async function storageSummaryAsync(signal?: AbortSignal): Promise<ReturnType<typeof storageSummary>> {
-  const stories: ReturnType<typeof storageSummary>["stories"] = [];
+export async function storageSummaryAsync(signal?: AbortSignal) {
+  const stories: { item: Series; bytes: number }[] = [];
   for (const item of (await loadCatalogAsync(signal)).filter(item => item.hasLocalFiles)) stories.push({ item, bytes: await folderBytesAsync(new Directory(LIBRARY, item.slug), signal) });
   return { free: freeBytes(), covers: await folderBytesAsync(COVERS, signal), stories: stories.sort((a, b) => b.bytes - a.bytes) };
-}
-export function storageSummary() {
-  return { free: freeBytes(), covers: folderBytes(COVERS), stories: loadCatalog().filter(item => item.hasLocalFiles).map(item => ({ item, bytes: folderBytes(new Directory(LIBRARY, item.slug)) })).sort((a, b) => b.bytes - a.bytes) };
 }
 export function updateStoryOptions(slug: string, change: Partial<SavedStory>): Record<string, SavedStory> {
   return updateStoriesOptions([slug], change);
@@ -123,7 +120,8 @@ export function sourceForRequest(url: string): SourceId | undefined {
   return sourceIdForUrl(url, true);
 }
 type IntegrityResult = { damaged: number; checked: number; legacy: boolean };
-function* chapterIntegrity(slug: string, id: string): Generator<void, IntegrityResult> {
+export async function verifyChapterFilesAsync(slug: string, id: string, signal: AbortSignal): Promise<IntegrityResult> {
+  throwIfAborted(signal);
   const folder = chapterDirectory(slug, id);
   const manifest = JSON.parse(new File(folder, ".complete").textSync());
   if (manifest.kind === "novel") {
@@ -132,35 +130,18 @@ function* chapterIntegrity(slug: string, id: string): Generator<void, IntegrityR
     return { damaged: Array.isArray(value.paragraphs) && value.paragraphs.length && (!manifest.hash || file.md5 === manifest.hash) ? 0 : 1, checked: 1, legacy: !manifest.hash };
   }
   if (!Array.isArray(manifest.urls)) {
-    const count = chapterFiles(slug, id).length;
+    const count = chapterReadState(slug, id).files.length;
     return { damaged: count ? 0 : 1, checked: count, legacy: true };
   }
   let damaged = 0;
   for (let index = 0; index < manifest.urls.length; index++) {
-    const url = manifest.urls[index], ext = new URL(url).pathname.match(/\.(avif|gif|jpe?g|png|webp)$/i)?.[0].toLowerCase() || ".webp";
-    const file = new File(folder, `${String(index + 1).padStart(3, "0")}${ext}`);
+    const file = new File(folder, panelFilename(manifest.urls[index], index));
     const hash = manifest.hashes?.[index];
     if (!file.exists || !file.size || (hash && file.md5 !== hash)) damaged++;
-    yield;
-  }
-  return { damaged, checked: manifest.urls.length, legacy: !manifest.hashes };
-}
-export function verifyChapterFiles(slug: string, id: string): IntegrityResult {
-  const scan = chapterIntegrity(slug, id);
-  let step = scan.next();
-  while (!step.done) step = scan.next();
-  return step.value;
-}
-export async function verifyChapterFilesAsync(slug: string, id: string, signal: AbortSignal): Promise<IntegrityResult> {
-  throwIfAborted(signal);
-  const scan = chapterIntegrity(slug, id);
-  let step = scan.next();
-  for (let files = 1; !step.done; files++) {
-    if (files % 4 === 0) {
+    if ((index + 1) % 4 === 0) {
       await new Promise(resolve => setTimeout(resolve, 0));
       throwIfAborted(signal);
     }
-    step = scan.next();
   }
-  return step.value;
+  return { damaged, checked: manifest.urls.length, legacy: !manifest.hashes };
 }

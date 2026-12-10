@@ -2,11 +2,11 @@ import { useMemo } from "react";
 import { Tabs } from "expo-router";
 import { View } from "react-native";
 import { Icon, color } from "../../components/ui";
-import { useDownloads, useShelf } from "../../lib/app-state";
+import { useDownloads, useLibraryStatus } from "../../lib/app-state";
 import { unreadReleases } from "../../lib/release-policy";
 
 export default function TabLayout() {
-  const { catalog, updates, read, saved } = useShelf();
+  const { catalog, updates, read, saved } = useLibraryStatus();
   const downloads = useDownloads(true);
   const updatedStories = useMemo(() => catalog.filter(item => updates[item.slug]?.length && saved[item.slug]?.bookmarked && unreadReleases(updates[item.slug], read[item.slug], item.chapterIds).length).length, [catalog, read, saved, updates]);
   return <View style={{ flex: 1, backgroundColor: color.bg }}>

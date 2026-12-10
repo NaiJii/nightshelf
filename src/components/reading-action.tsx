@@ -6,7 +6,7 @@ import { Pressable } from "./pressable";
 import { color, Icon, ui } from "./ui";
 
 export function ReadingAction({ item, chapter, fraction, read }: { item: Series; chapter: string; fraction: number; read: boolean }) {
-  const navigation = useReaderNavigation(item.slug, item.title, undefined, undefined, true);
+  const navigation = useReaderNavigation(item.slug, item.title);
   const saved = Boolean(item.localChapters?.includes(chapter));
   const label = readingActionLabel(chapter, saved, fraction, read);
   return <View>

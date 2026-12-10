@@ -147,19 +147,17 @@ await assert.rejects(()=>applyActivity(activity,"java"), /Kotlin/);
 await assert.rejects(()=>applyActivity("class UnknownActivity {}"), /locate MainActivity/);
 // Execute the actual WebView script: a near-end scroll, zoom, failed image or
 // background timer must never falsely mark a chapter as read.
-function readerSession(novel = false, imageCount = 2, canvasPreview = false) {
+function readerSession(novel = false, imageCount = 2) {
   let now = 1000, rect = { top: 400, bottom: 850, left: 0, right: 400 };
   let tick, timerId = 0, firstBottom = -10;
   const events = {}, timers = new Map();
   const advance = ms => { now += ms; for (const [id, timer] of [...timers]) if (timer.at <= now && timers.delete(id)) timer.callback(); };
   const messages = [], seeks = []; let loaded = false;
-  const elements = Object.fromEntries(['reader-scrubber','scrub-range','scrub-preview','scrub-crop','scrub-text','scrub-label','scrub-position'].map(id => [id, {
-    hidden: ['reader-scrubber','scrub-preview','scrub-text'].includes(id), value: '0', style: {}, offsetHeight: 68, clientHeight: 152, attributes: {}, listeners: {},
+  const elements = Object.fromEntries(['reader-scrubber','scrub-range','scrub-position'].map(id => [id, {
+    hidden: id === 'reader-scrubber', value: '0', style: {}, offsetHeight: 68, attributes: {}, listeners: {},
     addEventListener(type, callback) { this.listeners[type] = callback; }, setAttribute(name,value) { this.attributes[name] = value; }, closest:()=>true,
   }]));
-  const draws = [];
-  if (canvasPreview) elements['scrub-crop'].querySelector = () => ({height:152,getContext:()=>({clearRect(){},drawImage: (...args)=>draws.push(args)})});
-  const image = { naturalHeight: 2000, src:'file:///last.webp',textContent:'A preview of the last paragraph.',complete: true, naturalWidth: 1000, getBoundingClientRect: () => rect };
+  const image = { naturalHeight: 2000, src:'file:///last.webp',complete: true, naturalWidth: 1000, getBoundingClientRect: () => rect };
   const window = { readerActive: false, visualViewport: { offsetTop: 0, offsetLeft: 0, height: 800, width: 400, scale: 1, addEventListener(type, callback) { events[`viewport-${type}`] = callback; } }, ReactNativeWebView: { postMessage: data => messages.push(JSON.parse(data)) } };
   const firstImage = {src:"file:///first.webp",complete:true,naturalWidth:1000,getBoundingClientRect:()=>({top:-500,bottom:firstBottom,left:0,right:400})};
   const document = { getElementById:id=>elements[id], querySelectorAll:()=>novel ? [image] : [], hidden: false, images: novel ? [] : imageCount === 1 ? [image] : [firstImage,image], documentElement: { scrollHeight: 1600 }, querySelector: () => novel ? image : null };
@@ -170,7 +168,7 @@ function readerSession(novel = false, imageCount = 2, canvasPreview = false) {
   const context = { window, document, Date: { now: () => now }, innerHeight: 800, innerWidth: 400, scrollY: 800, scrollTo(x,y) { seeks.push(y); if(loaded)context.scrollY=y; }, addEventListener: (type, callback) => { events[type] = callback; }, setInterval: callback => { tick = callback; }, setTimeout(callback, delay) { const id = ++timerId; timers.set(id, {callback, at: now + delay}); return id; }, clearTimeout(id) { timers.delete(id); } };
   vm.runInNewContext((novel ? readerHtml([], 0, {title:"Chapter",paragraphs:["Last paragraph"]}) : reader).match(/<script>([\s\S]*?)<\/script>/)[1], context);
   events.load(); loaded = true; window.readerActive = true;
-  return { image, window, document, messages, seeks, elements, advance, draws, getScroll:()=>context.scrollY,
+  return { image, window, document, messages, seeks, elements, advance, getScroll:()=>context.scrollY,
     setPanels(panels) { document.images.forEach((image,index)=>{const panel=panels[index];image.getBoundingClientRect=()=>({top:panel.top-context.scrollY,bottom:panel.top+panel.height-context.scrollY,left:0,right:panel.width});}); },
     input(type,value) { if(value!==undefined)elements['scrub-range'].value=String(value); elements['scrub-range'].listeners[type]({target:elements['scrub-range']}); },
     emit(type, event = {}) { events[type](event); }, setBottom(value) { rect.bottom = value; }, setFirstBottom(value) { firstBottom = value; }, setScroll(value) { context.scrollY = value; }, tick(ms = 250) { advance(ms); tick(); } };
@@ -364,7 +362,8 @@ if (process.argv.includes("--live")) {
 }
 
 // Chapter changes require a deliberate, unzoomed swipe beyond a visible edge.
-const edges = readerSession(); edges.window.readerContinuous = true;
+const edges = readerSession();
+edges.window.readerSetNeighbors([null,null]);
 edges.setBottom(750); edges.tick();
 assert.ok(edges.messages.some(message=>message.complete));
 function swipe(session,x,y,dx,dy) {
@@ -379,11 +378,11 @@ edges.setScroll(0); swipe(edges,100,200,0,90);
 assert.equal(edges.messages.at(-1).boundary,'previous');
 const boundaryCount=()=>edges.messages.filter(message=>message.boundary).length;
 const beforeEdges=boundaryCount();
-edges.window.readerContinuous=false;swipe(edges,100,200,0,90);
-edges.window.readerContinuous=true;edges.window.visualViewport.scale=2;swipe(edges,100,200,0,90);
+edges.window.readerActive=false;swipe(edges,100,200,0,90);
+edges.window.readerActive=true;edges.window.visualViewport.scale=2;swipe(edges,100,200,0,90);
 edges.window.visualViewport.scale=1;swipe(edges,100,200,100,90);
 edges.setScroll(200);swipe(edges,100,200,0,90);
-assert.equal(boundaryCount(),beforeEdges,'disabled continuous reading, zoom, horizontal movement and midchapter scrolls cannot change chapters');
+assert.equal(boundaryCount(),beforeEdges,'inactive readers, zoom, horizontal movement and midchapter scrolls cannot change chapters');
 console.log('Continuous reader edge gesture checks passed');
 
 const scrub = readerSession();
@@ -391,28 +390,18 @@ scrub.setScroll(0);scrub.document.documentElement.scrollHeight=5000;
 scrub.setPanels([{top:0,height:1000,width:400},{top:1000,height:4000,width:400}]);
 scrub.window.readerChromeVisible=true;scrub.window.readerUpdateControls();
 assert.equal(scrub.elements['reader-scrubber'].hidden,false);
+assert.equal(scrub.elements['scrub-position'].textContent,'1/2');
 const revealed = readerSession();
 const revealFinger = {clientX:380,clientY:400};
 revealed.emit('touchstart',{touches:[revealFinger]}); revealed.emit('touchend',{touches:[]});
 const beforeRevealSeek = revealed.getScroll();
 revealed.input('change',7500);
 assert.equal(revealed.getScroll(),beforeRevealSeek,'the tap that reveals controls cannot seek');
-const canvasScrub = readerSession(false, 2, true);
-canvasScrub.setScroll(0);
-canvasScrub.document.documentElement.scrollHeight = 5000;
-canvasScrub.setPanels([{top:0,height:1000,width:400},{top:1000,height:4000,width:400}]);
-canvasScrub.window.readerChromeVisible = true;
-canvasScrub.window.readerUpdateControls();
-canvasScrub.input('input',9000);
-assert.equal(canvasScrub.draws[0]?.[0],canvasScrub.image,'preview draws the already loaded panel');
-canvasScrub.input('input',9001);
-assert.equal(canvasScrub.draws.length,1,'subpixel movement does not redraw an already decoded preview crop');
-assert.equal(canvasScrub.elements['scrub-crop'].style.backgroundImage,undefined,'canvas preview does not load a second full-size background');
+assert.doesNotMatch(reader, /<canvas|scrub-preview/);
 const beforePreview=scrub.messages.length, seeksBefore=scrub.seeks.length;
 scrub.input('input',5000);
-assert.equal(scrub.elements['scrub-preview'].hidden,false);
-assert.equal(scrub.elements['scrub-label'].textContent,'Page 2/2 · 28%','preview locates the position inside a long panel');
-assert.equal(scrub.elements['scrub-crop'].style.backgroundImage,'url("file:///last.webp")','preview uses only the saved image');
+assert.equal(scrub.elements['scrub-position'].textContent,'2/2','the page indicator updates while dragging');
+assert.equal(scrub.elements['scrub-range'].attributes['aria-valuetext'],'Page 2 of 2');
 assert.equal(scrub.seeks.length,seeksBefore,'previewing never scrolls the real chapter');
 assert.equal(scrub.messages.length,beforePreview,'previewing cannot save position, prefetch or mark read');
 const scrubTarget=scrub.elements['scrub-range'];
@@ -420,7 +409,7 @@ for(const type of ['touchstart','touchmove','touchend','click'])scrub.emit(type,
 assert.equal(scrub.messages.length,beforePreview,'slider gestures cannot toggle chrome, zoom or navigate chapters');
 scrub.input('change');
 assert.equal(scrub.getScroll(),2100,'releasing seeks to the selected continuous offset');
-assert.equal(scrub.elements['scrub-preview'].hidden,true);
+assert.equal(scrub.elements['scrub-position'].textContent,'2/2');
 assert.equal(scrub.window.readerChromeVisible,true,'seeking leaves controls visible');
 assert.ok(!scrub.messages.some(message=>message.complete),'seeking with controls visible does not complete a chapter');
 scrub.input('input',9000);scrub.input('pointercancel');
@@ -441,10 +430,9 @@ assert.equal(scrub.elements['reader-scrubber'].style.transform,'scale(0.5)');
 assert.equal(scrub.elements['reader-scrubber'].style.width,'36px');
 assert.equal(scrub.elements['reader-scrubber'].style.left,'208px','controls stay anchored when zoomed and panned');
 const proseScrub=readerSession(true);proseScrub.window.readerChromeVisible=true;proseScrub.window.readerUpdateControls();proseScrub.input('input',6000);
-assert.equal(proseScrub.elements['scrub-crop'].hidden,true);
-assert.equal(proseScrub.elements['scrub-text'].textContent,'A preview of the last paragraph.');
-assert.equal(proseScrub.elements['scrub-label'].textContent,'60% of chapter');
-console.log('Reader scrubber preview, commit, cancel, long-panel, zoom and read-completion checks passed');
+assert.equal(proseScrub.elements['scrub-position'].textContent,'60%');
+assert.equal(proseScrub.elements['scrub-range'].attributes['aria-valuetext'],'60% of chapter');
+console.log('Reader scrubber position, commit, cancel, long-panel, zoom and read-completion checks passed');
 
 const resumeStory={chapterIds:['1','2','3'],localChapters:['1','2']};
 assert.equal(resumeTarget(resumeStory,{chapter:'2'},{}),'2','unfinished chapters resume where the reader stopped');

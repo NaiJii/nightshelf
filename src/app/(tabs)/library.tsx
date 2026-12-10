@@ -69,13 +69,29 @@ export default function Library() {
       const inProgress = Boolean(position && position.fraction > 0 && position.fraction < 1 && !read[item.slug]?.[position.chapter]);
       return libraryPriority(item, saved[item.slug], inProgress);
     };
-    const date = (item: Series) => Date.parse((sort === "updated" ? item.updatedAt : history[item.slug]?.readAt || item.syncedAt) || "") || 0;
-    return scoped.filter(item => {
+    const matches = scoped.filter(item => {
       if (updatesOnly && !updateCount(item.slug, item.chapterIds)) return false;
       if (list !== "all" && saved[item.slug]?.list !== list) return false;
       const chapters = scope === "downloads" ? item.localChapters : item.chapterIds || item.localChapters;
       return !unreadOnly || chapters?.some(id => !read[item.slug]?.[id]);
-    }).sort((a, b) => (scope === "autoDownload" && sort === "activity" ? Number(updateCount(b.slug, b.chapterIds) > 0) - Number(updateCount(a.slug, a.chapterIds) > 0) || (b.updatedAt || "").localeCompare(a.updatedAt || "") : 0) || priority(a) - priority(b) || (sort === "title" ? a.title.localeCompare(b.title) : date(b) - date(a)));
+    });
+    const byTitle = (a: Series, b: Series) => a.title.localeCompare(b.title);
+    if (sort === "title") return matches.sort(byTitle);
+    const activity = sort === "activity";
+    const auto = activity && scope === "autoDownload";
+    const ranked = matches.map(item => ({
+      item,
+      priority: activity ? priority(item) : 0,
+      time: Date.parse((activity ? history[item.slug]?.readAt || item.syncedAt : item.updatedAt) || "") || 0,
+      hasRelease: auto && updateCount(item.slug, item.chapterIds) > 0,
+    }));
+    return ranked.sort((a, b) => {
+      if (auto) {
+        const byRelease = Number(b.hasRelease) - Number(a.hasRelease) || (b.item.updatedAt || "").localeCompare(a.item.updatedAt || "");
+        if (byRelease) return byRelease;
+      }
+      return a.priority - b.priority || b.time - a.time || (activity ? 0 : byTitle(a.item, b.item));
+    }).map(({ item }) => item);
   }, [scoped, saved, scope, read, updateCount, updatesOnly, unreadOnly, list, sort, history]);
   const filtered = Boolean(term) || updatesOnly || unreadOnly || list !== "all";
   function clearFilters() { setStatus("all"); setList("all"); setQuery(""); }
@@ -99,7 +115,7 @@ export default function Library() {
   return <SafeAreaView edges={["top"]} style={ui.safe}><View style={{flex:1}}><FlatList style={{flex:1}} keyboardDismissMode="on-drag" removeClippedSubviews={false}
     data={library} keyExtractor={item => item.slug} initialNumToRender={8} maxToRenderPerBatch={8} windowSize={5}
     contentContainerStyle={{ paddingBottom: 26 }} keyboardShouldPersistTaps="handled"
-    refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void sync(false, true)} tintColor="transparent" colors={["transparent"]} progressBackgroundColor="transparent" />}
+    refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void sync()} tintColor="transparent" colors={["transparent"]} progressBackgroundColor="transparent" />}
     ListHeaderComponent={<><PageHeading title="Your library" subtitle="SAVED FOR YOU" /><View style={{ paddingHorizontal: 22 }}>
     <View style={[ui.row,{backgroundColor:color.surface,borderRadius:12,paddingHorizontal:12,marginBottom:12}]}><Icon name="search-outline" tint={color.muted} size={19}/><TextInput accessibilityLabel="Search your library" value={query} onChangeText={setQuery} placeholder="Search your library…" placeholderTextColor={color.muted} style={{flex:1,color:color.text,height:48}}/>{query ? <Pressable accessibilityLabel="Clear library search" onPress={()=>setQuery("")} style={{padding:10}}><Icon name="close" size={17}/></Pressable>:null}</View>
     {bulkMessage ? <Text accessibilityLiveRegion="polite" style={ui.muted}>{bulkMessage}</Text>:null}
@@ -117,7 +133,8 @@ export default function Library() {
       const chapters = item.localChapters || [];
       const last = history[item.slug];
       const newCount = updateCount(item.slug, item.chapterIds);
-      const continuation = resumeTarget(item, last, read[item.slug]) || nextUnread(chapterList(item.chapterIds, chapters, {}, "all", "", false), undefined, read[item.slug]);
+      const readable = scope === "downloads" ? { ...item, chapterIds: chapters } : item;
+      const continuation = resumeTarget(readable, last, read[item.slug]) || nextUnread(chapterList(readable.chapterIds, chapters, {}, "all", "", false), undefined, read[item.slug]);
       const chapter = continuation || chapters[0];
       return <View key={item.slug} style={{ paddingHorizontal: 22, paddingVertical: 14, borderBottomWidth: 1, borderColor: color.line }}>
         <View style={[ui.row, { alignItems: "flex-start" }]}>
@@ -125,7 +142,7 @@ export default function Library() {
           <Pressable onPress={() => open(item)} onLongPress={() => select(item)}><Cover item={item} style={{ width: 70, height: 98, borderRadius: 11 }} /><View style={{position:"absolute",bottom:5,right:5}}><DownloadBadge slug={item.slug}/></View></Pressable>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Pressable onPress={() => open(item)} onLongPress={() => select(item)}><Text numberOfLines={2} style={{ color: color.text, fontWeight: "800", fontSize: 16, lineHeight: 21 }}>{item.title}</Text><PublicationStatus item={item} /></Pressable>
-            {newCount > 0 && <Pressable accessibilityLabel={`${newCount} new unread chapters of ${item.title}`} onPress={() => open(item)} onLongPress={() => select(item)} style={[ui.row, { alignSelf: "flex-start", marginTop: 4, paddingVertical: 4, gap: 5 }]}><Icon name="sparkles" size={12} tint={color.lilac} /><Text style={{ color: color.lilac, fontWeight: "700", fontSize: 11 }}>{newCount} new {newCount === 1 ? "chapter" : "chapters"}</Text></Pressable>}
+            {newCount > 0 && <Pressable accessibilityLabel={`${newCount} new unread chapters of ${item.title}`} onPress={() => selecting ? toggle(item) : router.push({ pathname: "/series/[slug]", params: { slug: item.slug, filter: "new" } })} onLongPress={() => select(item)} style={[ui.row, { alignSelf: "flex-start", marginTop: 4, paddingVertical: 4, gap: 5 }]}><Icon name="sparkles" size={12} tint={color.lilac} /><Text style={{ color: color.lilac, fontWeight: "700", fontSize: 11 }}>{newCount} new {newCount === 1 ? "chapter" : "chapters"}</Text></Pressable>}
             {chapter && !selecting && <ReadingAction item={item} chapter={chapter} fraction={chapterProgress(last, chapter)} read={Boolean(read[item.slug]?.[chapter])} />}
           </View>
           {item.hasLocalFiles && !selecting && <Pressable accessibilityRole="button" accessibilityLabel={`Library actions for ${item.title}`} disabled={deleting} hitSlop={8} onPress={() => showActions(item)} style={{ minWidth: 48, minHeight: 48, alignItems: "center", justifyContent: "center" }}><Icon name="ellipsis-vertical" tint={color.muted} size={18} /></Pressable>}

@@ -2,8 +2,9 @@ import { readJson, writeJson } from "./json-store";
 import { Directory, File, Paths } from "expo-file-system";
 import { chapterSort } from "./parser";
 import type { DiscoveryFilters, NovelText, Period, SavedStory, Series, SortOrder } from "./parser";
-import type { DownloadJob } from "./download-queue";
 import { throwIfAborted } from "./request-control";
+import { panelFilename } from "./panel-paths";
+import { applyDownloadPatch, type DownloadJob, type DownloadPatch, type RecoverableDownloadPlan } from "./download-ledger";
 
 export const ROOT = new Directory(Paths.document, "nightshelf");
 export const LIBRARY = new Directory(ROOT, "library");
@@ -15,6 +16,7 @@ const SAVED = new File(ROOT, "saved.json");
 const READ = new File(ROOT, "read.json");
 const RELEASES = new File(ROOT, "releases.json");
 const UPDATES = new File(ROOT, "release-updates.json");
+const RELEASE_SCAN = new File(ROOT, "release-scan.json");
 const DOWNLOADS = new File(ROOT, "downloads.json");
 const DOWNLOAD_STOPS = new Directory(ROOT, "download-stops");
 export function loadDownloadStops(): string[] {
@@ -31,11 +33,49 @@ export function loadDownloads(): DownloadJob[] {
   initializeStorage();
   try { const jobs = readJson<DownloadJob[]>(DOWNLOADS, []); return Array.isArray(jobs) ? jobs.filter(job => job?.series && safePart(job.series.slug) && typeof job.selection === "string") : []; } catch { return []; }
 }
-export function saveDownloads(jobs: DownloadJob[]): void { initializeStorage(); writeJson(DOWNLOADS, jobs); }
+export function patchDownloads(patch: DownloadPatch, native?: (payload: string) => boolean): boolean {
+  if (native) return native(JSON.stringify(patch));
+  const jobs = applyDownloadPatch(loadDownloads(), patch);
+  if (!jobs) return false;
+  writeJson(DOWNLOADS, jobs);
+  return true;
+}
+export function recoverDownloadPlans(plans: RecoverableDownloadPlan[], native?: (payload: string) => boolean) {
+  const known = new Set(loadDownloads().map(job => job.series.slug));
+  let stories: Map<string, Series> | undefined, stops: Set<string> | undefined;
+  for (const { id, chapters, automatic, job } of plans) {
+    if (known.has(id) || !chapters.length) continue;
+    const series = (stories ??= new Map(catalogMetadata().map(item => [item.slug, item]))).get(id) ?? job?.series;
+    if (series?.slug !== id) continue;
+    const paused = (stops ??= new Set(loadDownloadStops())).has(id);
+    patchDownloads({ recoverPlan: true, add: {
+      ...job, series, chapters, selection: chapters.join(","),
+      native: true, autoBookmark: automatic, status: paused ? "paused" : "waiting", progress: 0,
+      pauseRequested: paused, message: paused ? "Paused · saved pages kept" : "Recovered Android download",
+    } }, native);
+  }
+}
+export function loadReleaseScanCursor(): string | undefined {
+  initializeStorage();
+  const { slug } = readJson<{ slug?: string }>(RELEASE_SCAN, {});
+  return typeof slug === "string" && safePart(slug) ? slug : undefined;
+}
+export function saveReleaseScanCursor(slug: string): void {
+  if (!safePart(slug)) throw new Error("Invalid release scan cursor.");
+  initializeStorage();
+  writeJson(RELEASE_SCAN, { slug });
+}
 export type Preferences = DiscoveryFilters & { autoAppUpdates?: boolean; searchHistory?: Record<string, string[]>; readerContinuous: boolean; readerPrefetch: boolean; autoDownloadLimitMB: number; readerKeepAwake: boolean; readerBrightness: number; readerVolumeScroll: boolean; releaseNotifications: boolean; deleteAfterReading: boolean; autoSync: boolean; mobileData: "ask" | "allow" | "never"; sort: SortOrder; period: Period; novelFontSize: number; novelTheme: "dark" | "sepia" };
 export const DEFAULT_PREFERENCES: Preferences = { readerContinuous: true, readerPrefetch: true, autoDownloadLimitMB: 2048, source: "asura", webtoonLanguage: "en", webtoonCollection: "originals", readerKeepAwake: true, readerBrightness: -1, readerVolumeScroll: false, releaseNotifications: false, deleteAfterReading: false, autoSync: true, mobileData: "ask", sort: "smart", contentMode: "all", hideDownloaded: true, hideLiked: false, hideBookmarked: false, period: "week", novelFontSize: 19, novelTheme: "dark" };
 export type PanelPosition = { index: number; offset: number };
 export type ReadingPosition = { chapter: string; fraction: number; readAt: string; panel?: PanelPosition; chapters?: Record<string, { fraction: number; readAt: string; panel?: PanelPosition }> };
+
+export function normalizePanelPosition(value: unknown): PanelPosition | undefined {
+  if (!value || typeof value !== "object") return;
+  const { index, offset } = value as Partial<PanelPosition>;
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || typeof offset !== "number" || !Number.isFinite(offset)) return;
+  return { index, offset: Math.max(0, Math.min(1, offset)) };
+}
 
 export function loadPreferences(): Preferences {
   initializeStorage();
@@ -66,8 +106,8 @@ export function savePosition(slug: string, chapter: string, fraction: number, pa
   if (![slug, chapter].every(safePart) || !Number.isFinite(fraction)) throw new Error("Invalid reading position.");
   const history = readingHistory(), previous = history[slug];
   const chapters = { ...previous?.chapters };
-  if (previous && !chapters[previous.chapter]) chapters[previous.chapter] = { fraction: previous.fraction, readAt: previous.readAt };
-  const anchor = panel && Number.isInteger(panel.index) && panel.index >= 0 && Number.isFinite(panel.offset) ? { index: panel.index, offset: Math.max(0, Math.min(1, panel.offset)) } : undefined;
+  if (previous && !chapters[previous.chapter]) chapters[previous.chapter] = { fraction: previous.fraction, readAt: previous.readAt, panel: previous.panel };
+  const anchor = normalizePanelPosition(panel);
   const position = { fraction: Math.max(0, Math.min(1, fraction)), readAt: new Date().toISOString(), ...(anchor ? { panel: anchor } : {}) };
   chapters[chapter] = position;
   history[slug] = { chapter, ...position, chapters };
@@ -78,21 +118,27 @@ export function readChapters(): Record<string, Record<string, string>> {
   initializeStorage();
   try { return readJson(READ, {}); } catch { return {}; }
 }
-export function markChapterRead(slug: string, chapter: string): void {
-  setChaptersRead(slug, [chapter], true);
+export function markChapterRead(slug: string, chapter: string) {
+  return setChaptersRead(slug, [chapter], true);
 }
-export function setChaptersRead(slug: string, chapters: string[], value: boolean): void {
+export function setChaptersRead(slug: string, chapters: string[], value: boolean) {
   if (![slug, ...chapters].every(safePart)) throw new Error("Invalid chapter selection.");
   const read = readChapters();
   const state = { ...read[slug] };
+  let changed = false;
   for (const chapter of chapters) {
-    if (value) state[chapter] ||= new Date().toISOString();
+    if (Boolean(state[chapter]) === value) continue;
+    if (value) state[chapter] = new Date().toISOString();
     else delete state[chapter];
+    changed = true;
   }
-  read[slug] = state;
-  writeJson(READ, read);
-  const history = readingHistory();
+  if (changed) {
+    read[slug] = state;
+    writeJson(READ, read);
+  }
+  let history: ReturnType<typeof readingHistory> | undefined;
   if (!value && chapters.length) {
+    history = readingHistory();
     const readAt = new Date().toISOString();
     const position = history[slug] ||= { chapter: chapters[0], fraction: 0, readAt };
     position.chapters ||= {};
@@ -102,6 +148,7 @@ export function setChaptersRead(slug: string, chapters: string[], value: boolean
     }
     writeJson(HISTORY, history);
   }
+  return { read, history };
 }
 export function releaseSnapshots(): Record<string, string[]> {
   initializeStorage();
@@ -129,11 +176,7 @@ export function clearReleaseUpdates(slug: string): void {
 }
 
 export function chapterIntact(slug: string, chapter: string): boolean {
-  try {
-    const folder = chapterDirectory(slug, chapter);
-    const manifest = JSON.parse(new File(folder, ".complete").textSync());
-    return savedChapterState(slug, chapter, folder, manifest).complete;
-  } catch { return false; }
+  return chapterReadState(slug, chapter, false).complete;
 }
 
 export const SEED: Series[] = [{
@@ -183,17 +226,18 @@ export function novelChapter(slug: string, chapter: string): NovelText | null {
 }
 
 export function localChapters(slug: string): string[] {
-  if (!safePart(slug)) return [];
-  const folder = new Directory(LIBRARY, slug);
-  if (!folder.exists) return [];
-  return completedChapterIds(folder.list());
+  return completedChapterIds(libraryEntries(slug));
+}
+function libraryEntries(slug: string): (Directory | File)[] {
+  const folder = safePart(slug) ? new Directory(LIBRARY, slug) : null;
+  return folder?.exists ? folder.list() : [];
 }
 
 function completedChapterIds(entries: (Directory | File)[]): string[] {
-  return entries
-    .filter(item => item instanceof Directory && item.name.startsWith("chapter-") && new File(item, ".complete").exists)
-    .map(item => item.name.replace(/^chapter-/, ""))
-    .sort(chapterSort);
+  return entries.flatMap(entry => completedChapterId(entry) ?? []).sort(chapterSort);
+}
+function completedChapterId(entry: Directory | File): string | undefined {
+  if (entry instanceof Directory && entry.name.startsWith("chapter-") && new File(entry, ".complete").exists) return entry.name.slice(8);
 }
 
 export function catalogMetadata(): Series[] {
@@ -204,27 +248,30 @@ export function catalogMetadata(): Series[] {
 }
 
 export function loadCatalog(): Series[] {
-  return catalogMetadata().map(localMetadata);
+  return catalogMetadata().map(item => localMetadata(item, libraryEntries(item.slug)));
 }
-function localMetadata(item: Series): Series {
-  const folder = safePart(item.slug) ? new Directory(LIBRARY, item.slug) : null;
-  const entries = folder?.exists ? folder.list() : [];
-  return { ...item, updatedAt: item.sourceDates ? item.updatedAt : undefined, localChapters: completedChapterIds(entries), hasLocalFiles: entries.length > 0 };
+function localMetadata(item: Series, entries: (Directory | File)[], chapters = completedChapterIds(entries)): Series {
+  return { ...item, updatedAt: item.sourceDates ? item.updatedAt : undefined, localChapters: chapters, hasLocalFiles: entries.length > 0 };
 }
-export async function loadCatalogAsync(signal?: AbortSignal): Promise<Series[]> {
-  const items = catalogMetadata(), result: Series[] = [];
+export async function loadCatalogAsync(signal?: AbortSignal, slugs?: ReadonlySet<string>): Promise<Series[]> {
+  throwIfAborted(signal);
+  const catalog = catalogMetadata();
+  const items = slugs ? catalog.filter(item => slugs.has(item.slug)) : catalog;
+  const result: Series[] = [];
   for (let start = 0; start < items.length; start += 8) {
     await new Promise(resolve => setTimeout(resolve, 0));
     throwIfAborted(signal);
     for (const item of items.slice(start, start + 8)) {
-      const folder = safePart(item.slug) ? new Directory(LIBRARY, item.slug) : null;
-      const entries = folder?.exists ? folder.list() : [];
+      const entries = libraryEntries(item.slug);
       const chapters: string[] = [];
       for (let index = 0; index < entries.length; index += 32) {
         await new Promise(resolve => setTimeout(resolve, 0)); throwIfAborted(signal);
-        for (const entry of entries.slice(index, index + 32)) if (entry instanceof Directory && entry.name.startsWith("chapter-") && new File(entry, ".complete").exists) chapters.push(entry.name.slice(8));
+        for (const entry of entries.slice(index, index + 32)) {
+          const id = completedChapterId(entry);
+          if (id !== undefined) chapters.push(id);
+        }
       }
-      result.push({ ...item, updatedAt: item.sourceDates ? item.updatedAt : undefined, localChapters: chapters.sort(chapterSort), hasLocalFiles: entries.length > 0 });
+      result.push(localMetadata(item, entries, chapters.sort(chapterSort)));
     }
   }
   return result;
@@ -257,10 +304,7 @@ export function mergeCatalog(updates: Series[], rankings = false): void {
 }
 
 function plannedPanels(folder: Directory, urls: string[]): File[] {
-  return urls.map((url, index) => {
-    const extension = new URL(url).pathname.match(/\.(avif|gif|jpe?g|png|webp)$/i)?.[0].toLowerCase() || ".webp";
-    return new File(folder, `${String(index + 1).padStart(3, "0")}${extension}`);
-  });
+  return urls.map((url, index) => new File(folder, panelFilename(url, index)));
 }
 
 function listedPanels(folder: Directory): string[] {
@@ -268,18 +312,6 @@ function listedPanels(folder: Directory): string[] {
     .filter(item => item instanceof File && /^\d+\.(avif|gif|jpe?g|png|webp)$/i.test(item.name) && item.size > 0)
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
     .map(item => item.uri);
-}
-
-export function chapterFiles(slug: string, chapter: string, includeMissing = false): string[] {
-  const folder = chapterDirectory(slug, chapter);
-  if (!folder.exists) return [];
-  try {
-    const manifest = JSON.parse(new File(folder, ".complete").textSync());
-    if (manifest.quality === 2 && Array.isArray(manifest.urls)) {
-      return plannedPanels(folder, manifest.urls).filter(file => includeMissing || (file.exists && file.size)).map(file => file.uri);
-    }
-  } catch { /* legacy download uses directory listing */ }
-  return listedPanels(folder);
 }
 
 function savedChapterState(slug: string, chapter: string, folder: Directory, manifest: { kind?: string; hash?: string; quality?: number; urls?: string[] }) {
@@ -301,25 +333,26 @@ function savedChapterState(slug: string, chapter: string, folder: Directory, man
 }
 
 /** Only publish an ordered prefix of committed panels; .part files are never readable. */
-export function chapterReadState(slug: string, chapter: string): { files: string[]; total: number; complete: boolean } {
+export function chapterReadState(slug: string, chapter: string, includePartial = true): { files: string[]; total: number; complete: boolean } {
+  const empty = { files: [], total: 0, complete: false };
   try {
     const folder = chapterDirectory(slug, chapter);
-    if (!folder.exists) return { files: [], total: 0, complete: false };
     const marker = new File(folder, ".complete");
     if (marker.exists) {
       try { return savedChapterState(slug, chapter, folder, JSON.parse(marker.textSync())); }
       catch {
+        if (!includePartial) return empty;
         const files = listedPanels(folder);
         return { files, total: files.length, complete: false };
       }
     }
+    if (!includePartial || !folder.exists) return empty;
     try {
       const plan = JSON.parse(new File(folder, ".panels.json").textSync());
       if (Array.isArray(plan.urls) && plan.urls.every((url: unknown) => typeof url === "string")) {
         const files: string[] = [];
         for (const [index, url] of (plan.urls as string[]).entries()) {
-          const ext = new URL(url).pathname.match(/\.(avif|gif|jpe?g|png|webp)$/i)?.[0].toLowerCase() || ".webp";
-          const file = new File(folder, `${String(index + 1).padStart(3, "0")}${ext}`);
+          const file = new File(folder, panelFilename(url, index));
           if (!file.exists || !file.size) break;
           try { if (new File(folder, `.original-${index + 1}`).textSync() !== url) break; } catch { break; }
           files.push(file.uri);
@@ -327,14 +360,11 @@ export function chapterReadState(slug: string, chapter: string): { files: string
         return { files, total: plan.urls.length, complete: false };
       }
     } catch { /* Older partial downloads can still expose their committed prefix. */ }
-    const files = chapterFiles(slug, chapter);
-    const prefix: string[] = [];
-    for (const [index, uri] of files.entries()) {
-      if (Number(uri.split("/").at(-1)?.split(".")[0]) !== index + 1) break;
-      prefix.push(uri);
-    }
-    return { files: prefix, total: prefix.length, complete: false };
-  } catch { return { files: [], total: 0, complete: false }; } // A cancellation can remove the folder during a scan.
+    const files = listedPanels(folder);
+    const gap = files.findIndex((uri, index) => Number(uri.split("/").at(-1)?.split(".")[0]) !== index + 1);
+    if (gap !== -1) files.length = gap;
+    return { files, total: files.length, complete: false };
+  } catch { return empty; } // A cancellation can remove the folder during a scan.
 }
 
 

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FlatList, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useSourceRetry } from "../../components/use-source-retry";
-import { useShelf } from "../../lib/app-state";
+import { useDiscoveryState } from "../../lib/app-state";
 import { filterDiscovery, sortExplore } from "../../lib/parser";
 import { exploreQuery, rememberExploreQuery, exploreSession, rememberExplore } from "../../lib/explore-session";
 import { networkGuard } from "../../lib/network";
@@ -18,12 +18,12 @@ import { DiscoveryControls, PopularPeriods } from "../../components/discovery-co
 import { RefreshBar } from "../../components/refresh-bar";
 
 export default function Explore() {
-  const { preferences } = useShelf();
+  const { preferences } = useDiscoveryState();
   const provider = `${preferences.source}:${preferences.webtoonLanguage}:${preferences.webtoonCollection}`;
   return <ExploreResults key={provider} provider={provider} />;
 }
 export function ExploreResults({ provider }: { provider: string }) {
-  const { catalog, preferences, saved, browse, updatePreferences, rememberSearch, sync, refreshing: checkingReleases } = useShelf();
+  const { catalog, preferences, saved, browse, updatePreferences, rememberSearch, sync, refreshing: checkingReleases } = useDiscoveryState();
   const [manualCheckPending, setManualCheckPending] = useState(false);
   const [query, setQuery] = useState(() => exploreQuery(provider));
   const [debounced, setDebounced] = useState(() => exploreQuery(provider).trim());
@@ -142,7 +142,7 @@ export function ExploreResults({ provider }: { provider: string }) {
       setRefreshing(true);
       setManualCheckPending(true);
       setReload(value => value + 1);
-      void Promise.resolve(sync(false, true, access)).finally(() => setManualCheckPending(false));
+      void Promise.resolve(sync(false, access)).finally(() => setManualCheckPending(false));
     }} />}
     ListHeaderComponent={<><PageHeading title="Explore" subtitle="FIND SOMETHING TO READ" />
       <View style={[ui.row, { marginHorizontal: 22, paddingHorizontal: 15, backgroundColor: color.surface, borderRadius: 13, marginBottom: 12 }]}><Icon name="search-outline" tint={color.muted} /><TextInput accessibilityLabel="Search selected source" placeholder={alternate ? "Search this source" : "Search comics and novels"} returnKeyType="search" onSubmitEditing={() => { setDebounced(query.trim()); setReload(value => value + 1); }} placeholderTextColor={color.muted} value={query} onChangeText={value => { setQuery(value); rememberExploreQuery(provider, value); }} style={{ flex: 1, height: 50, color: color.text }} />{query ? <Pressable accessibilityLabel="Clear search" onPress={() => { setQuery(""); setDebounced(""); rememberExploreQuery(provider, ""); }} style={{padding:12}}><Icon name="close" size={18} tint={color.muted}/></Pressable> : null}</View>
@@ -153,12 +153,12 @@ export function ExploreResults({ provider }: { provider: string }) {
       {webtoon && <Text style={[ui.muted, { fontSize: 11, marginHorizontal: 22, marginBottom: 14 }]}>Search {preferences.webtoonCollection === "canvas" ? "Canvas" : "Originals"} in the selected language. Rankings use {info.name}’s current lists; A–Z sorts loaded titles.</Text>}
       {!alternate && info.localSorts.includes(preferences.sort) && <Text style={[ui.muted, { fontSize: 11, marginHorizontal: 22, marginBottom: 14 }]}>Sorting applies to loaded titles. Scroll to discover more.</Text>}
     </>}
-    ListEmptyComponent={loading || waitingForCatalog ? <View accessibilityLabel="Loading story previews" style={{ padding: 22, gap: 18 }}>{[0, 1, 2].map(index => <View key={index} style={{ height: 160, backgroundColor: color.surface, borderRadius: 16 }} />)}</View> : !hasMore ? <Text style={[ui.empty, { paddingHorizontal: 22 }]}>Nothing matches these filters. Try adjusting them.</Text> : null}
+    ListEmptyComponent={loading || waitingForCatalog ? <View accessibilityLabel="Loading story previews" style={{ padding: 22, gap: 18 }}>{[0, 1, 2].map(index => <View key={index} style={{ height: 160, backgroundColor: color.surface, borderRadius: 16 }} />)}</View> : !shortQuery && !error && !hasMore ? <Text style={[ui.empty, { paddingHorizontal: 22 }]}>Nothing matches these filters. Try adjusting them.</Text> : null}
     ListFooterComponent={<View style={{ paddingHorizontal: 22, paddingVertical: 20, alignItems: "center", gap: 10 }}>
       {!loading && !waitingForCatalog && <>
         {error ? <Text style={[ui.muted, { textAlign: "center" }]}>{error}</Text> : null}
         {info.verification && needsVerification(error) && <Pressable onPress={verify} style={[ui.primary, { minWidth: 160 }]}><Text style={ui.primaryText}>Verify and retry</Text></Pressable>}
-        {error && hasMore ? <Pressable accessibilityLabel="Retry loading titles" onPress={() => void loadMore(true)} style={[ui.chip, { minWidth: 160, alignItems: "center" }]}><Text style={{ color: color.lilac }}>Retry</Text></Pressable> : !hasMore ? <Text style={ui.muted}>{preferences.sort === "trending" && !debounced ? "End of this ranking" : "You’ve reached the end"}</Text> : null}
+        {error && hasMore ? <Pressable accessibilityLabel="Retry loading titles" onPress={() => void loadMore(true)} style={[ui.chip, { minWidth: 160, alignItems: "center" }]}><Text style={{ color: color.lilac }}>Retry</Text></Pressable> : !shortQuery && !error && !hasMore && visible.length > 0 ? <Text style={ui.muted}>{preferences.sort === "trending" && !debounced ? "End of this ranking" : "You’ve reached the end"}</Text> : null}
       </>}
     </View>}
   /><RefreshBar loading={loading || waitingForCatalog || checkingReleases}

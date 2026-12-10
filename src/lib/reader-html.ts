@@ -22,18 +22,13 @@ export function readerHtml(files: string[], fraction = 0, novel?: NovelText | nu
 .reader-chapter[data-complete="false"]{min-height:100vh}
 .download-tail[data-state="paused"] .download-ring:before,.download-tail[data-state="error"] .download-ring:before,.download-tail[data-state="stopped"] .download-ring:before{animation:none;border-top-color:#c9a7ff30}
 #reader-scrubber{position:fixed;z-index:2;box-sizing:border-box;width:36px;display:grid;place-items:center;background:#111117de;color:#e5d7fa;border:1px solid #ffffff22;border-radius:18px;transform-origin:top left;font:10px/1.4 sans-serif;touch-action:none}
-#reader-scrubber[hidden],#scrub-preview[hidden],#scrub-crop[hidden],#scrub-text[hidden]{display:none}
+#reader-scrubber[hidden]{display:none}
 #scrub-range{display:block;writing-mode:vertical-lr;direction:ltr;inline-size:calc(100% - 34px);block-size:28px;margin:0;accent-color:#c9a7ff;touch-action:none}
 #scrub-range{-webkit-appearance:none;appearance:none;background:transparent}
 #scrub-range::-webkit-slider-runnable-track{inline-size:100%;block-size:3px;border-radius:3px;background:#8f7ca84f}
 #scrub-range::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:12px;height:12px;margin-left:-4.5px;border:2px solid #ead9ff;border-radius:50%;background:#9977cb}
 #scrub-range:focus-visible{outline:1px solid #c9a7ff;border-radius:12px}
-#scrub-position{display:block;text-align:center;font-variant-numeric:tabular-nums;font-weight:700}
-#scrub-crop canvas{display:block;width:100%;height:100%}
-#scrub-preview{position:absolute;top:50%;right:calc(100% + 8px);transform:translateY(-50%);width:132px;background:#17171f;border:1px solid #ffffff24;border-radius:10px;overflow:hidden;box-shadow:0 3px 12px #0008;pointer-events:none}
-#scrub-crop{height:152px;background-repeat:no-repeat;background-color:#08080b}
-#scrub-text{padding:12px;color:#f7f4fb;font:13px/1.5 Georgia,serif;max-height:140px;overflow:hidden}
-#scrub-label{display:block;padding:7px;text-align:center;color:#c9a7ff}
+#scrub-position{display:block;text-align:center;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:9px;font-weight:700;pointer-events:none}
 </style>
 <div id="chapter-toast" aria-live="polite"></div>
 <aside id="reader-ending" hidden aria-label="End of available chapters"></aside>
@@ -44,9 +39,8 @@ export function readerHtml(files: string[], fraction = 0, novel?: NovelText | nu
 #reader-ending button{font:12px sans-serif;border:1px solid #9385aa55;border-radius:12px;padding:12px;margin:4px;background:transparent;color:inherit}
 </style>
 <aside id="reader-scrubber" hidden aria-label="Chapter navigation">
-  <div id="scrub-preview" hidden aria-hidden="true"><div id="scrub-crop"><canvas width="132" height="152"></canvas></div><div id="scrub-text" hidden></div><span id="scrub-label"></span></div>
   <input id="scrub-range" type="range" min="0" max="10000" step="1" value="0" aria-label="Chapter position">
-  <output id="scrub-position" for="scrub-range"></output>
+  <output id="scrub-position" for="scrub-range" aria-hidden="true"></output>
 </aside><script>
 let timer; let images = [...document.images]; let restored = false, finished = false;
 let chapterRoot = document.getElementById('reader-chapter'), readerChapter = chapterRoot?.dataset.chapter || '';
@@ -58,77 +52,43 @@ function chapterBounds() {
 function chapterNodes(selector) { return [...(chapterRoot || document).querySelectorAll(selector)]; }
 window.readerActive = false;
 window.readerChromeVisible = false;
-window.readerContinuous = false;
 let swipe, userScrolled = false;
 let touch, lastTouchEnd = -Infinity, chromeSettlesUntil = 0, scrolling = false;
 const scrubber = document.getElementById('reader-scrubber'), range = document.getElementById('scrub-range');
-const preview = document.getElementById('scrub-preview'), crop = document.getElementById('scrub-crop'), snippet = document.getElementById('scrub-text');
-const scrubLabel = document.getElementById('scrub-label'), scrubPosition = document.getElementById('scrub-position');
-const previewCanvas = crop.querySelector?.('canvas');
-const previewContext = previewCanvas?.getContext?.('2d');
-let scrubbing = false, previewFrame = 0, scrubLockedUntil = 0;
-let previewRegion, previewHeight = 152;
+const scrubPosition = document.getElementById('scrub-position');
+let scrubbing = false, scrubFrame = 0, scrubLockedUntil = 0;
 function scrubFraction(value) { const number = Number(value); return Number.isFinite(number) ? Math.max(0, Math.min(1, number)) : 0; }
-function scrubTarget(fraction) {
-  const bounds = chapterBounds();
-  const y = bounds.start + fraction * Math.max(0, bounds.end - bounds.start - innerHeight);
-  const nodes = images.length ? images : chapterNodes('.novel p');
-  let low = 0, high = Math.max(0, nodes.length - 1);
+function scrubOffset(fraction, bounds = chapterBounds()) {
+  return bounds.start + fraction * Math.max(0, bounds.end - bounds.start - innerHeight);
+}
+function pageAtOffset(offset) {
+  let low = 0, high = images.length - 1;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    if (nodes[middle].getBoundingClientRect().bottom + scrollY > y) high = middle;
+    const panel = images[middle].parentElement;
+    if (panel.getBoundingClientRect().bottom + scrollY > offset) high = middle;
     else low = middle + 1;
   }
-  const index = low;
-  const node = nodes[index], rect = node?.getBoundingClientRect();
-  const within = rect ? Math.max(0, y - rect.top - scrollY) : 0;
-  const percent = Math.round(fraction * 100);
-  const label = images.length ? 'Page ' + (index + 1) + '/' + images.length + (rect && rect.bottom - rect.top > innerHeight ? ' · ' + Math.round(within / Math.max(1, rect.bottom - rect.top) * 100) + '%' : '') : percent + '% of chapter';
-  return {y, node, rect, within, label};
+  return low + 1;
 }
-function showScrubPreview() {
-  previewFrame = 0;
-  if (!scrubbing || scrubber.hidden) return;
-  const target = scrubTarget(scrubFraction(Number(range.value) / 10000));
-  preview.hidden = false; scrubLabel.textContent = target.label;
-  crop.hidden = !images.length; snippet.hidden = Boolean(images.length);
-  if (images.length && target.node && target.rect) {
-    const {node, rect, within} = target;
-    const ratio = 132 / Math.max(1, rect.right - rect.left);
-    const panelHeight = rect.bottom - rect.top;
-    const height = previewHeight;
-    const maxOffset = Math.max(0, panelHeight * ratio - height);
-    const offset = Math.min(within * ratio, maxOffset);
-    if (previewContext && node.complete && node.naturalWidth > 0 && node.naturalHeight > 0 && panelHeight > 0) {
-      // Use a four-pixel step in the preview. Seeking still uses the exact drag position.
-      const previewOffset = Math.min(Math.round(offset / 4) * 4, maxOffset);
-      const region = node.src + '/' + previewOffset + '/' + height;
-      if (previewRegion !== region) {
-        previewRegion = region;
-        if (previewCanvas.height !== height) previewCanvas.height = height;
-        const sourceScale = node.naturalHeight / (panelHeight * ratio);
-        const sourceHeight = Math.min(node.naturalHeight, height * sourceScale);
-        const sourceTop = Math.min(node.naturalHeight - sourceHeight, previewOffset * sourceScale);
-        previewContext.clearRect(0, 0, 132, height);
-        previewContext.drawImage(node, 0, sourceTop, node.naturalWidth, sourceHeight, 0, 0, 132, sourceHeight / sourceScale);
-      }
-    } else if (!previewContext) {
-      const image = 'url(' + JSON.stringify(node.src) + ')';
-      if (crop.style.backgroundImage !== image) crop.style.backgroundImage = image;
-      crop.style.backgroundSize = '132px auto'; crop.style.backgroundPosition = 'center -' + Math.round(offset) + 'px';
-    } else if (previewRegion !== undefined) {
-      previewRegion = undefined;
-      previewContext.clearRect(0, 0, 132, previewCanvas.height);
-    }
-  } else snippet.textContent = (target.node?.textContent || '').slice(0, 180);
-  range.setAttribute('aria-valuetext', target.label); scrubPosition.textContent = Math.round(Number(range.value) / 100) + '%';
+function updateScrubPosition(fraction, bounds) {
+  const page = images.length && (fraction === 1 ? images.length : pageAtOffset(scrubOffset(fraction, bounds)));
+  const total = Math.max(images.length, Number(chapterRoot?.dataset.total) || 0);
+  const value = page ? page + '/' + total : Math.round(fraction * 100) + '%';
+  if (scrubPosition.textContent === value) return;
+  scrubPosition.textContent = value;
+  range.setAttribute('aria-valuetext', page ? 'Page ' + page + ' of ' + total : value + ' of chapter');
 }
-function cancelScrub() { scrubbing = false; preview.hidden = true; window.readerUpdateControls(); }
+function paintScrubPosition() {
+  scrubFrame = 0;
+  if (scrubbing && !scrubber.hidden) updateScrubPosition(scrubFraction(Number(range.value) / 10000));
+}
+function cancelScrub() { scrubbing = false; window.readerUpdateControls(); }
 window.readerUpdateControls = () => {
   const toast = document.getElementById('chapter-toast');
   if (toast) toast.hidden = !window.readerActive || window.readerChromeVisible || document.hidden;
   scrubber.hidden = !restored || !window.readerActive || !window.readerChromeVisible || document.hidden;
-  if (scrubber.hidden) { scrubbing = false; preview.hidden = true; return; }
+  if (scrubber.hidden) { scrubbing = false; return; }
   const viewport = window.visualViewport, scale = viewport?.scale || 1;
   const width = viewport?.width || innerWidth, height = viewport?.height || innerHeight;
   const railHeight = Math.min(250, Math.max(96, height * scale * 0.42));
@@ -137,31 +97,28 @@ window.readerUpdateControls = () => {
   scrubber.style.left = ((viewport?.offsetLeft || 0) + width - 44 / scale) + 'px';
   scrubber.style.top = ((viewport?.offsetTop || 0) + (height - railHeight / scale) / 2) + 'px';
   scrubber.style.transform = 'scale(' + 1 / scale + ')';
-  previewHeight = Math.round(Math.min(152, Math.max(64, height * scale * 0.3)));
-  crop.style.height = previewHeight + 'px';
   const bounds = chapterBounds();
   range.disabled = bounds.end - bounds.start <= innerHeight;
   if (!scrubbing) {
     const fraction = scrubFraction((scrollY + (viewport?.offsetTop || 0) - bounds.start) / Math.max(1, bounds.end - bounds.start - innerHeight));
     range.value = String(Math.round(fraction * 10000));
-    const label = scrubTarget(fraction).label;
-    scrubPosition.textContent = Math.round(fraction * 100) + '%'; range.setAttribute('aria-valuetext', label);
+    updateScrubPosition(fraction, bounds);
   }
 };
 range.addEventListener('pointerdown', () => { scrubLockedUntil = 0; });
 range.addEventListener('input', () => {
-  if (scrubber.hidden || Date.now() < scrubLockedUntil) { cancelScrub(); return; }
+  if (scrubber.hidden || range.disabled || Date.now() < scrubLockedUntil) { cancelScrub(); return; }
   scrubbing = true;
-  if (!previewFrame) {
-    if (typeof requestAnimationFrame === 'function') previewFrame = requestAnimationFrame(showScrubPreview);
-    else showScrubPreview();
+  if (!scrubFrame) {
+    if (typeof requestAnimationFrame === 'function') scrubFrame = requestAnimationFrame(paintScrubPosition);
+    else paintScrubPosition();
   }
 });
 range.addEventListener('change', () => {
   if (scrubber.hidden || range.disabled || Date.now() < scrubLockedUntil) { cancelScrub(); return; }
-  const target = scrubTarget(scrubFraction(Number(range.value) / 10000));
-  scrubbing = false; preview.hidden = true; chromeSettlesUntil = Date.now() + 600;
-  scrollTo(0, target.y); report(); window.readerUpdateControls();
+  const offset = scrubOffset(scrubFraction(Number(range.value) / 10000));
+  scrubbing = false; chromeSettlesUntil = Date.now() + 600;
+  scrollTo(0, offset); report();
 });
 range.addEventListener('pointercancel', cancelScrub);
 range.addEventListener('touchcancel', cancelScrub);
@@ -223,7 +180,7 @@ addEventListener('touchcancel', () => { swipe = null; touch = null; });
 addEventListener('touchend', event => {
   lastTouchEnd = Date.now();
   if (scrubEvent(event)) return;
-  if (swipe && !event.touches.length && window.readerContinuous && window.readerActive && !document.hidden && !window.readerChromeVisible && Math.abs(swipe.dy) > 60 && Math.abs(swipe.dy) > Math.abs(swipe.dx) * 1.5) {
+  if (swipe && !event.touches.length && neighbors && window.readerActive && !document.hidden && !window.readerChromeVisible && Math.abs(swipe.dy) > 60 && Math.abs(swipe.dy) > Math.abs(swipe.dx) * 1.5) {
     if (swipe.bottom && swipe.dy < 0 && (finished || checkCompletion())) window.ReactNativeWebView.postMessage(JSON.stringify({boundary:'next',chapter:readerChapter}));
     else if (swipe.top && swipe.dy > 0) window.ReactNativeWebView.postMessage(JSON.stringify({boundary:'previous',chapter:readerChapter}));
   }
@@ -320,7 +277,7 @@ let edgeRequested = '';
 let lastStreamY = scrollY;
 let restoreTarget;
 let pendingPanelRestore;
-window.readerNeighbors = [];
+let neighbors;
 let endingConfig;
 function sectionFor(id) { return [...chapterHost.children].find(node => node.dataset.chapter === id); }
 function setDownloadState(node, complete, total) {
@@ -392,18 +349,17 @@ function keepReaderAnchor(change) {
   if (delta) scrollTo(0, scrollY + delta);
 }
 function trimChapters() {
-  if (!chapterHost) return;
+  if (!chapterHost || !neighbors) return;
   keepReaderAnchor(() => {
     for (const node of [...chapterHost.children]) {
-      if (node !== chapterRoot && !window.readerNeighbors.includes(node.dataset.chapter)) node.remove();
+      if (node !== chapterRoot && !neighbors.includes(node.dataset.chapter)) node.remove();
     }
     renderEnding();
   });
 }
 window.readerTrimChapters = trimChapters;
-window.readerSetNeighbors = (ids, continuous) => {
-  window.readerNeighbors = ids;
-  window.readerContinuous = continuous;
+window.readerSetNeighbors = ids => {
+  neighbors = ids;
   // Removing content above the viewport requires scrollTo, which stops Android
   // momentum. Wait for scrolling to settle before reclaiming those sections.
   if (!scrolling) trimChapters();
@@ -448,7 +404,7 @@ window.readerRestorePanel = (id, panel) => {
   report();
 };
 window.readerTrackChapter = () => {
-  if (!chapterHost || !restored || !window.readerActive || document.hidden || !window.readerContinuous || scrubbing || (window.visualViewport?.scale || 1) > 1.05) return;
+  if (!chapterHost || !neighbors || !restored || !window.readerActive || document.hidden || scrubbing || (window.visualViewport?.scale || 1) > 1.05) return;
   const y = window.visualViewport?.offsetTop || 0;
   const node = [...chapterHost.children].find(node => {
     const rect = node.getBoundingClientRect(); return rect.top <= y + 1 && rect.bottom > y + 1;
@@ -488,9 +444,9 @@ window.readerAttachChapter = (id, content, complete = true, total = 0) => {
   attaching.set(id, node);
   Promise.all(pending).then(() => {
     attaching.delete(id);
-    // Downloads can finish after changing chapter or turning continuous mode off.
-    if (!window.readerContinuous || (!window.readerNeighbors.includes(id) && restoreTarget?.id !== id) || sectionFor(id)) return;
-    keepReaderAnchor(() => window.readerNeighbors[0] === id ? chapterHost.prepend(node) : chapterHost.append(node));
+    // A download can finish after the reader moves past its chapter.
+    if (!neighbors || (!neighbors.includes(id) && restoreTarget?.id !== id) || sectionFor(id)) return;
+    keepReaderAnchor(() => neighbors[0] === id ? chapterHost.prepend(node) : chapterHost.append(node));
     lastStreamY = scrollY; renderEnding();
     if (restoreTarget?.id === id) window.readerRestorePosition(id, restoreTarget.fraction);
     window.readerRefreshEnding?.();
